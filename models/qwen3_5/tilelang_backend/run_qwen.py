@@ -127,14 +127,24 @@ def main() -> None:
     parser.add_argument("--check", action="store_true", help="Compare against CPU FP32 decoding")
     parser.add_argument("--hybrid", action="store_true", help="Use CPU layers with TileLang GEMV")
     parser.add_argument(
+        "--ub-chunks", type=int, default=1,
+        help="Split cache initialization and token selection into this many equal UB tiles",
+    )
+    parser.add_argument(
+        "--delta-rows", type=int, choices=(8, 16, 32, 64), default=16,
+        help="State rows per UB tile for DeltaNet prefill and decode (default: 16)",
+    )
+    parser.add_argument(
         "--delta-block-steps", type=int, choices=range(1, PREFILL_BLOCK_ROWS + 1), default=1,
         help="DeltaNet time block length for NPU prefill (default: 1)",
     )
     args = parser.parse_args()
     if args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be positive")
-    if args.hybrid and args.delta_block_steps != 1:
-        parser.error("--delta-block-steps requires the NPU-resident decoder")
+    if args.hybrid and (args.delta_block_steps != 1 or args.delta_rows != 16):
+        parser.error("--delta-block-steps and --delta-rows require the NPU-resident decoder")
+    if args.ub_chunks < 1 or (args.hybrid and args.ub_chunks != 1):
+        parser.error("--ub-chunks must be positive and requires the NPU-resident decoder")
 
     start = time.perf_counter()
     model, tokenizer = load_model(args.model)
@@ -168,7 +178,10 @@ def main() -> None:
         from device_decoder import DeviceDecoder
 
         start = time.perf_counter()
-        device = DeviceDecoder(model, input_ids.size(1) + args.max_new_tokens - 1)
+        device = DeviceDecoder(
+            model, input_ids.size(1) + args.max_new_tokens - 1, ub_chunks=args.ub_chunks,
+            delta_rows=args.delta_rows,
+        )
         prep_time = time.perf_counter() - start
         print(f"Prepared TileLang device decoder in {prep_time:.2f} s")
         del model

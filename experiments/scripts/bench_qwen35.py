@@ -3,6 +3,7 @@
 import argparse
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -30,7 +31,7 @@ def make_om(args, records, cleanup):
     records.add("setup", graph_load_s=perf_counter() - start, numpy=numpy.__version__,
                 capacity=engine.capacity, graph_dir=str(args.om), prefill_width=engine.prefill.width)
 
-    def request(ids, _block):
+    def request(ids, _block, _rows):
         row = engine.generate(ids, args.steps, EOS)
         return dict(generated_ids=row["generated_token_ids"], prefill_ms=None,
                     ttft_ms=row["prefill_ms"], step_ms=[row["prefill_ms"], *row["decode_ms"]],
@@ -103,9 +104,12 @@ def make_torch(args, records, cleanup):
         sys.path.insert(0, str(ROOT / "models/qwen3_5/tilelang_backend"))
         start = perf_counter()
         if args.backend == "tilelang":
-            from device_decoder import DeviceDecoder
+            from device_decoder import DeltaLayer, DeviceDecoder
 
-            device = DeviceDecoder(model, args.capacity)
+            device = DeviceDecoder(
+                model, args.capacity, ub_chunks=args.ub_chunks, delta_rows=args.delta_rows[0],
+            )
+            mixers = [mixer for mixer, *_ in device.layers if isinstance(mixer, DeltaLayer)]
             del model
         else:
             from run_qwen import prepare_projections
@@ -116,7 +120,7 @@ def make_torch(args, records, cleanup):
     records.add("setup", **metadata)
     print(f"{args.backend} ready", flush=True)
 
-    def request(ids, block):
+    def request(ids, block, rows):
         tensor = torch.tensor([ids])
         if device is None:
             def decode(cache):
@@ -125,6 +129,11 @@ def make_torch(args, records, cleanup):
 
             return measure(lambda: cpu_prefill(model, tensor), decode)
 
+        # Keep model weights resident. Change the launch configuration before
+        # timing a fresh cache, prefill and decode on the same device.
+        if len(args.delta_rows) > 1:
+            for mixer in mixers:
+                mixer.set_rows(rows)
         torch.npu.reset_peak_memory_stats()
         before = torch.npu.memory_allocated()
 
@@ -147,6 +156,14 @@ def make_torch(args, records, cleanup):
     return request
 
 
+def request_order(blocks, row_counts, rep):
+    """Alternate block order and balance the position of each row count."""
+    shift = (max(0, rep) // 2) % len(row_counts)
+    order = row_counts[shift:] + row_counts[:shift]
+    pairs = [(block, rows) for block in blocks for rows in order]
+    return pairs if rep % 2 == 0 else pairs[::-1]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("backend", choices=["cpu", "tilelang", "hybrid", "om"])
@@ -156,6 +173,9 @@ def main():
     parser.add_argument("--lengths", type=int, nargs="+", default=[20, 128, 256])
     parser.add_argument("--blocks", type=int, nargs="+", default=[1, 8])
     parser.add_argument("--capacity", type=int, default=512)
+    parser.add_argument("--ub-chunks", type=int, default=1, help="Cache and vocabulary UB tiles")
+    parser.add_argument("--delta-rows", type=int, nargs="+", choices=(8, 16, 32, 64),
+                        default=[16], help="Interleave these row counts within the same model")
     parser.add_argument("--steps", type=int, default=8)
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--extra-repeats", type=int, default=0,
@@ -163,10 +183,19 @@ def main():
     args = parser.parse_args()
     if min(args.lengths) < 2 or args.steps < 1 or args.repeats < 1:
         parser.error("Need at least two input tokens and positive steps/repeats")
+    if args.ub_chunks < 1:
+        parser.error("--ub-chunks must be positive")
+    if len(set(args.delta_rows)) != len(args.delta_rows):
+        parser.error("--delta-rows must contain distinct sizes")
+    if args.backend != "tilelang" and (args.ub_chunks != 1 or args.delta_rows != [16]):
+        parser.error("--ub-chunks and --delta-rows require the tilelang backend")
     if args.backend in {"tilelang", "om"} and max(args.lengths) + args.steps > args.capacity:
         parser.error("Request exceeds cache capacity")
     records = Records(args.output)
     records.add("metadata", model="qwen35", backend=args.backend, revision=REVISION,
+                ub_chunks=args.ub_chunks,
+                delta_rows=args.delta_rows[0] if len(args.delta_rows) == 1 else args.delta_rows,
+                ub_strategy=os.getenv("TL_ASCEND_UB_STRATEGY", ""),
                 eos=sorted(EOS), **board())
     with ExitStack() as cleanup:
         request = (make_om if args.backend == "om" else make_torch)(args, records, cleanup)
@@ -175,6 +204,7 @@ def main():
             ids = input_ids(length)
             records.add("input", case=case, input_ids=ids)
             blocks = args.blocks if args.backend == "tilelang" else [None]
+            settings = request_order(blocks, args.delta_rows, 0)
             samples = []
             for rep in range(-1, args.repeats + args.extra_repeats):
                 if rep == args.repeats:
@@ -188,22 +218,24 @@ def main():
                         return (q3 - q1) / median(values)
 
                     if not any(
-                        spread([r["ttft_ms"] for b, r in samples if b == block]) >= .10
+                        spread([r["ttft_ms"] for key, r in samples if key == setting]) >= .10
                         or (args.steps > 1 and spread([
                             sum(r["step_ms"][1:]) / (len(r["step_ms"]) - 1)
-                            for b, r in samples if b == block and len(r["step_ms"]) > 1
+                            for key, r in samples if key == setting and len(r["step_ms"]) > 1
                         ]) >= .10)
-                        for block in blocks
+                        for setting in settings
                     ):
                         break
-                for block in blocks if rep % 2 == 0 else reversed(blocks):
-                    row = request(ids, block)
+                for block, rows in request_order(blocks, args.delta_rows, rep):
+                    row = request(ids, block, rows)
                     save_request(records, rep, case, args.backend, args.steps, EOS, row,
+                                 delta_rows=rows if args.backend == "tilelang" else None,
                                  block=block, capacity=args.capacity if args.backend in
                                  {"tilelang", "om"} else None)
                     if rep >= 0:
-                        samples.append((block, row))
-                    print(case, rep + 1, block, f'TTFT {row["ttft_ms"]:.1f} ms', flush=True)
+                        samples.append(((block, rows), row))
+                    detail = f" rows={rows}" if len(args.delta_rows) > 1 else ""
+                    print(case, rep + 1, block, f'TTFT {row["ttft_ms"]:.1f} ms{detail}', flush=True)
             records.add("board", case=case, **board())
 
 

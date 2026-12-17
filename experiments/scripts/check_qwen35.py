@@ -2,6 +2,8 @@
 
 import argparse
 from copy import deepcopy
+from hashlib import sha256
+import os
 from pathlib import Path
 import sys
 from time import perf_counter
@@ -30,6 +32,14 @@ def differences(a, b):
             "rms": delta.square().mean().sqrt().item()}
 
 
+def tensor_digest(tensors):
+    """Compare the actual CPU-side bytes across separate compiler and JIT runs."""
+    digest = sha256()
+    for tensor in tensors:
+        digest.update(tensor.contiguous().view(torch.uint8).numpy())
+    return digest.hexdigest()
+
+
 def compare_cache(a, b):
     assert a.position == b.position
     fields = ("history", "recurrent", "keys", "values")
@@ -39,6 +49,7 @@ def compare_cache(a, b):
         if name in {"keys", "values"}:
             ref, candidate = ref[:, :a.position], candidate[:, :b.position]
         results[name] = {"shape": list(ref.shape), "dtype": str(ref.dtype),
+                         "block8_sha256": tensor_digest([candidate]),
                          **differences(ref, candidate)}
     return results
 
@@ -112,6 +123,7 @@ def run_case(device, model, tokenizer, records, name, ids, text, budget, cpu_che
                 block8_stop="eos" if b[-1] in EOS else "limit", cache_position=out8.position,
                 block_first_difference=first_difference(a, b),
                 cpu_first_difference=first_difference(b, cpu_ids) if cpu_check else None,
+                logits_block8_sha256=tensor_digest(scores_b),
                 logits_block1_vs_block8=logits, logits_block8_vs_cpu_aligned=cpu_logits,
                 cache_after_prefill=prefix_cache, cache_after_decode=final_cache)
     if name == "capacity-504" and len(b) == budget:
@@ -161,12 +173,18 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--weights", type=Path, default=QWEN35 / "weights")
     parser.add_argument("--mode", choices=("real", "boundaries", "legacy"), default="real")
+    parser.add_argument("--ub-chunks", type=int, default=1, help="Cache and vocabulary UB tiles")
+    parser.add_argument("--delta-rows", type=int, choices=(8, 16, 32, 64), default=16)
     args = parser.parse_args()
+    if args.ub_chunks < 1:
+        parser.error("--ub-chunks must be positive")
     records = Records(args.output)
-    records.add("metadata", mode=args.mode, capacity=512, eos=sorted(EOS), **board())
+    records.add("metadata", mode=args.mode, capacity=512, eos=sorted(EOS),
+                ub_chunks=args.ub_chunks, delta_rows=args.delta_rows,
+                ub_strategy=os.getenv("TL_ASCEND_UB_STRATEGY", ""), **board())
     model, tokenizer, load_s = load_cpu(args.weights)
     start = perf_counter()
-    device = DeviceDecoder(model, 512)
+    device = DeviceDecoder(model, 512, ub_chunks=args.ub_chunks, delta_rows=args.delta_rows)
     records.add("setup", model_load_s=load_s, prepare_s=perf_counter() - start)
     if args.mode == "real":
         for name, text, budget in CASES:

@@ -41,7 +41,7 @@ class DeviceCache:
 
 
 class DeltaLayer:
-    def __init__(self, layer):
+    def __init__(self, layer, rows: int = 16):
         self.heads, self.width = layer.num_k_heads, layer.head_k_dim
         if (
             self.heads != layer.num_v_heads
@@ -64,7 +64,7 @@ class DeltaLayer:
         self.output = CubeLinear(layer.out_proj.weight)
         self.packed_size = self.packed.weight_npu.size(0)
         self.input_kernel = delta_input(self.heads, self.width, self.packed_size)
-        self.recurrence = delta_recurrence(self.heads, self.width)
+        self.set_rows(rows)
         self.output_kernel = delta_output(
             self.heads, self.width, self.packed_size, layer.layer_norm_epsilon,
         )
@@ -74,6 +74,11 @@ class DeltaLayer:
         )
         self.gate_params = torch.stack((layer.dt_bias, -layer.A_log.exp())).npu()
         self.norm_weight = layer.norm.weight.detach().npu()
+
+    def set_rows(self, rows: int) -> None:
+        """Select matching single-step and prefill tiling between requests."""
+        self.recurrence = delta_recurrence(self.heads, self.width, rows)
+        self.rows = rows
 
     def mix(self, packed, history, state, out, stream: int):
         mixed, gates = self.input_kernel(
@@ -98,7 +103,7 @@ class DeltaLayer:
                     packed[begin + step], history, self.conv_weight, self.gate_params,
                     mixed[step], gates[step], stream=stream,
                 )
-            recurrence = delta_recurrence_block(self.heads, self.width, steps, True)
+            recurrence = delta_recurrence_block(self.heads, self.width, steps, True, self.rows)
             core = recurrence(mixed[:steps], gates[:steps], state, stream=stream)
             for step in range(steps):
                 self.output_kernel(
@@ -136,7 +141,7 @@ class DeviceDecoder:
     """Keep activations and caches on NPU through token selection."""
 
     @torch.inference_mode()
-    def __init__(self, model, capacity: int):
+    def __init__(self, model, capacity: int, *, ub_chunks: int = 1, delta_rows: int = 16):
         text = model.model.language_model
         config = model.config.text_config
         width, eps = config.hidden_size, config.rms_norm_eps
@@ -144,6 +149,11 @@ class DeviceDecoder:
         self.mixer_width = config.num_attention_heads * config.head_dim
         if self.mixer_width != config.linear_num_value_heads * config.linear_value_head_dim:
             raise ValueError("The TileLang device decoder requires equal mixer output widths")
+        if (ub_chunks < 1 or config.linear_key_head_dim % ub_chunks
+                or (config.vocab_size // 128) % ub_chunks):
+            raise ValueError("UB chunks must evenly divide the state rows and vocabulary records")
+        if delta_rows not in (8, 16, 32, 64):
+            raise ValueError("DeltaNet rows must be 8, 16, 32 or 64")
 
         self.head = CubeLinear(model.lm_head.weight)
         self.table = (
@@ -162,7 +172,7 @@ class DeviceDecoder:
             for rows in (None, 1)
         )
         self.select_tiles = vocab_max_tiles(config.vocab_size)
-        self.select_token = vocab_select(config.vocab_size)
+        self.select_token = vocab_select(config.vocab_size, ub_chunks)
 
         # Text has the same position on all three mRoPE axes. Build the constant
         # lookup table once for the configured context capacity.
@@ -182,7 +192,7 @@ class DeviceDecoder:
                 cache_index = full_layers
                 full_layers += 1
             else:
-                mixer = DeltaLayer(layer.linear_attn)
+                mixer = DeltaLayer(layer.linear_attn, delta_rows)
                 cache_index = delta_layers
                 delta_layers += 1
 
@@ -201,7 +211,7 @@ class DeviceDecoder:
             ))
         self.kv_shape = (full_layers, capacity, config.num_key_value_heads, config.head_dim)
         self.zero_delta = zero_delta_cache(
-            delta_layers, config.linear_num_key_heads, config.linear_key_head_dim,
+            delta_layers, config.linear_num_key_heads, config.linear_key_head_dim, ub_chunks,
         )
         torch.npu.synchronize()
 

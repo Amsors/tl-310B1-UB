@@ -153,8 +153,11 @@ def vocab_max_tiles(vocab: int):
 
 
 @tilelang.jit(out_idx=[-1])
-def vocab_select(vocab: int):
+def vocab_select(vocab: int, chunks: int = 1):
     tiles = vocab // 128
+    if chunks < 1 or tiles % chunks:
+        raise ValueError("Vocabulary chunks must evenly divide the tile records")
+    rows = tiles // chunks
 
     @T.prim_func
     def main(
@@ -162,17 +165,21 @@ def vocab_select(vocab: int):
         token_id: T.Tensor((8,), "int32"),
     ):
         with T.Kernel(1, threads=1, is_npu=True):
-            records = T.alloc_ub((tiles, 8), "float32")
+            records = T.alloc_ub((rows, 8), "float32")
             result = T.alloc_ub((8,), "int32")
             value = T.alloc_var("float32", init=-65536.0)
             index = T.alloc_var("int32", init=0)
             with T.Scope("V"):
-                T.copy(best, records)
-                T.barrier_all()
-                for tile in T.serial(tiles):
-                    if tile == 0 or records[tile, 0] > value:
-                        value = records[tile, 0]
-                        index = T.cast(records[tile, 1], "int32")
+                for part in T.serial(chunks):
+                    T.copy(best[part * rows, 0], records)
+                    T.barrier_all()
+                    for tile in T.serial(rows):
+                        # Carry the winner across chunks, keeping the first index on ties.
+                        if part * rows + tile == 0 or records[tile, 0] > value:
+                            value = records[tile, 0]
+                            index = T.cast(records[tile, 1], "int32")
+                    if chunks > 1:
+                        T.barrier_all()
                 result[0] = index
                 T.barrier_all()
                 T.copy(result, token_id)

@@ -138,10 +138,22 @@ def delta_update(data, product, query, key, value, decay, beta, partials, result
     T.barrier_all()
 
 
+def _validate_delta_rows(width: int, rows: int):
+    # delta_update sums exactly two partials per row. AscendC WholeReduceSum
+    # accepts at most 255 repeats per call, so 128 full rows require a split.
+    if width != 128:
+        raise ValueError("DeltaNet requires two 64-element reductions per row")
+    if rows * (width // 64) > 255:
+        raise ValueError("DeltaNet exceeds the WholeReduceSum limit of 255 repeats")
+    # A contiguous FP32 value/result transfer must cover whole 32-byte units.
+    if rows < 1 or rows % 8 or width % rows:
+        raise ValueError("DeltaNet rows must be a positive multiple of 8 dividing the state width")
+
+
 @tilelang.jit(out_idx=[-1])
-def delta_recurrence(heads: int, width: int):
+def delta_recurrence(heads: int, width: int, rows: int = 16):
     # State is transposed to [head, value, key], making each dot product contiguous.
-    rows = 16
+    _validate_delta_rows(width, rows)
     tiles = width // rows
     chunks = width // 64
 
@@ -183,6 +195,7 @@ def delta_recurrence(heads: int, width: int):
 
 @tilelang.jit(out_idx=[-1])
 def delta_recurrence_block(heads: int, width: int, steps: int, keep_state: bool, rows: int = 16):
+    _validate_delta_rows(width, rows)
     tiles = width // rows
     chunks = width // 64
 
@@ -233,7 +246,7 @@ def delta_recurrence_block(heads: int, width: int, steps: int, keep_state: bool,
 
 
 @tilelang.jit(out_idx=[])
-def delta_output(heads: int, width: int, packed_size: int, eps: float):
+def delta_output(heads: int, width: int, packed_size: int, eps: float, split_scratch: bool = False):
     @T.prim_func
     def main(
         core: T.Tensor((heads, width), "float32"),
@@ -253,7 +266,13 @@ def delta_output(heads: int, width: int, packed_size: int, eps: float):
                 T.copy(packed[(3 * heads + head) * width], half_ub)
                 T.copy(weight, scale)
                 T.barrier_all()
-                sum_square(data, scratch, rms, width // 64)
+                # The split variant lets the planner place the two disjoint
+                # scratch lifetimes independently, with identical arithmetic.
+                if split_scratch:
+                    square = T.alloc_ub((width,), "float32")
+                    sum_square(data, square, rms, width // 64)
+                else:
+                    sum_square(data, scratch, rms, width // 64)
                 T.tile.mul(rms[0:1], rms[0:1], 1.0 / width)
                 T.tile.add(rms[0:1], rms[0:1], eps)
                 T.tile.sqrt(rms[0:1], rms[0:1])
@@ -411,7 +430,11 @@ def zero_padding(width: int):
 
 
 @tilelang.jit(out_idx=[-2, -1])
-def zero_delta_cache(layers: int, heads: int, width: int):
+def zero_delta_cache(layers: int, heads: int, width: int, chunks: int = 1):
+    if chunks < 1 or width % chunks:
+        raise ValueError("Cache chunks must evenly divide the state rows")
+    rows = width // chunks
+
     @T.prim_func
     def main(
         history: T.Tensor((layers, 3, 3 * heads, width), "float16"),
@@ -419,13 +442,15 @@ def zero_delta_cache(layers: int, heads: int, width: int):
     ):
         with T.Kernel(layers * heads, threads=1, is_npu=True) as block:
             layer, head = block // heads, block % heads
-            zero = T.alloc_ub((width, width), "float32")
+            zero = T.alloc_ub((rows, width), "float32")
             half_ub = T.alloc_ub((width,), "float16")
             with T.Scope("V"):
                 T.tile.fill(zero, 0.0)
                 T.tile.fill(half_ub, 0.0)
                 T.barrier_all()
-                T.copy(zero, state[layer, head, 0, 0])
+                # Reuse one read-only zero tile across disjoint state rows.
+                for part in T.serial(chunks):
+                    T.copy(zero, state[layer, head, part * rows, 0])
                 for pos in T.serial(3):
                     for channel in T.serial(3):
                         T.copy(half_ub, history[layer, pos, channel * heads + head, 0])
