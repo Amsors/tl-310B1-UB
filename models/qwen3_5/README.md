@@ -53,6 +53,23 @@ TileLang 将同一输入上的投影打包，预填充每组最多 32 token 的�
 [`device_ops.py`](tilelang_backend/device_ops.py) 的 `delta_output` 和
 [Qwen2.5 共用算子](../qwen2_5/decode_ops.py) 的 `residual_rmsnorm` 提供手工 UB 复用基线。
 [`test_device_ops.py`](tilelang_backend/test_device_ops.py) 可检查 `delta_input` 与
-`delta_recurrence` 多步执行的缓存正确性。
+`delta_recurrence` 多步执行的缓存正确性、分块清零和跨块并列最大值。
+
+NPU 常驻路径支持 `--ub-chunks`。它让缓存清零和词表选择在一次 kernel 调用中分块处理。
+该模型可选 1（默认）、2 或 4，块数须同时整除 128 行状态和 1940 条候选记录。
+另可用 `--delta-rows` 设定 DeltaNet 预填充与解码每块处理的状态行数，可选 8、16（默认）、
+32 或 64。`--delta-block-steps` 只控制预填充时连续处理的时间步数。
+下例在已构建本仓库 TileLang、准备好权重的环境里同时开启新的 UB 规划与四分块。
+选择 32 行和八步预填充，兼顾 UB 大小和请求时间。
+
+```bash
+TL_ASCEND_UB_STRATEGY=inplace TILELANG_CACHE_DIR="$(mktemp -d)" \
+    python -u models/qwen3_5/tilelang_backend/run_qwen.py "$qwen3_cache/weights" \
+    --ub-chunks 4 --delta-rows 32 --delta-block-steps 8 --check
+```
+
+同一份权重下交替测量时，32 行比 16 行的请求时间中位数低 2.0%～6.2%。
+八步预填充的递归核 UB 跨度从 17792 字节增加到 34432 字节。64 行更快，但要用 67712 字节。
+输入范围、容量口径和复跑步骤见 [UB 实验记录](../../experiments/README.md)。
 
 OM 导出、构建和 CPU／TileLang／OM 统一计时命令见[板端复跑指南](../../REPRODUCE.md#5-qwen35-动态-jit-与离线-om-对照)。

@@ -153,3 +153,27 @@ bash experiments/scripts/run_qwen.sh qwen35 cpu "$out/cpu.jsonl"
 bash experiments/scripts/run_qwen.sh qwen35 tilelang "$out/tilelang.jsonl"
 bash experiments/scripts/run_qwen.sh qwen35 om "$out/om.jsonl" --om "$om_dir"
 ```
+
+## 6. 复核首轮 UB 实验
+
+首轮以 `9aca783d` 为基线。准备好第 3 节的板端环境后，按[实验记录中的复跑命令](experiments/README.md#复跑)检查布局和算子。运行两代 Qwen 的对照还需要第 4 节的权重。
+
+已有首轮结果包时，可以只用 Python 3.11 和 `sha256sum` 离线复核。结果包单独保存，Git 忽略 `experiments/output/`。将 `ub-results.zip` 放在下方路径，从仓库根目录运行。命令会先校验压缩包和包内文件，再分别核对合成布局、关键路径搜索、板端算子和模型记录。
+
+```bash
+(
+  set -e
+  bundle=experiments/output/ub01/ub-results.zip
+  expected=3959ff7a6105ce6c78012449bb28c2e20890dcd25e5a429a100e2d7a58eb1713
+  printf '%s  %s\n' "$expected" "$bundle" | sha256sum --check -
+  review=$(mktemp -d)
+  python3.11 -m zipfile -e "$bundle" "$review"
+  cd "$review"
+  sha256sum --check --quiet SHA256SUMS
+  for check in stress path board models; do
+    python3.11 "raw/audit_$check.py"
+  done
+)
+```
+
+包内 `README.txt` 说明各批次的用途。`changes.patch` 对应首轮代码、测试及实验报告，在已包含这些提交的工作树中无需再次应用。离线复核检查已有记录，不会重新编译内核或测量硬件性能。
