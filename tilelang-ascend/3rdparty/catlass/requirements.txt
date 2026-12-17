@@ -1,0 +1,17 @@
+absl-py
+attrs
+cffi
+cython
+decorator
+expecttest
+ml_dtypes
+numpy
+pathlib2
+protobuf
+psutil
+pybind11
+pytest
+pyyaml
+requests
+scipy
+sympy

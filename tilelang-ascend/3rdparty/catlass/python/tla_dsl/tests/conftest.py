@@ -1,0 +1,81 @@
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+
+def _load_pretest_bootstrap(repo_root: Path):  # type: ignore[no-untyped-def]
+    module_path = repo_root / "tests" / "_bootstrap.py"
+    spec = importlib.util.spec_from_file_location("catlass_test_bootstrap", module_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(
+            f"Unable to load pretest bootstrap module from {module_path}"
+        )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def pytest_sessionstart(session: pytest.Session) -> None:
+    del session
+    repo_root = Path(__file__).resolve().parents[1]
+    bootstrap = _load_pretest_bootstrap(repo_root)
+    try:
+        bootstrap.ensure_pretest_mlir_build(repo_root)
+    except bootstrap.PretestBuildError as exc:
+        # Fail fast instead of letting tests run against missing MLIR
+        # binaries (which would fail later with confusing import errors).
+        pytest.exit(
+            f"Pre-test MLIR build check failed: {exc}\n"
+            "Run `./build.sh` first.",
+            returncode=1,
+        )
+
+
+def _compiler_tlair(kernel: Any, *, type_args: tuple[Any, ...] | None = None) -> str:
+    """Return the generic Tla IR text consumed by the runtime compiler path."""
+    from catlass.base_dsl import BaseDSL
+
+    lowered = BaseDSL()._lower(
+        kernel.fn,
+        kind=kernel.kind,
+        options=dict(kernel.options),
+        type_args=type_args,
+        location=kernel.decorator_location,
+    )
+    return lowered.asm(generic=True)
+
+
+@pytest.fixture(scope="session")
+def require_bc() -> Path:
+    """Auto-compile BC into tests/.cache and return the cache root.
+
+    BC compilation is an install-step responsibility, so the test session
+    never touches the shared install/CLI cache. Artifacts live in the
+    repo-local ``tests/.cache`` (gitignored), which also works on machines
+    without a usable ``/tmp``. The cache is reused across sessions, so the
+    compile happens only once; drop ``tests/.cache`` to force a rebuild.
+    """
+    from catlass.bc_compile import init
+
+    cache_root = Path(__file__).resolve().parent / ".cache"
+    os.environ["CATLASS_DSL_CACHE_DIR"] = str(cache_root)
+    init()
+    return cache_root
+
+
+@pytest.fixture
+def isolated_compile_cache(require_bc: Path, tmp_path: Path, monkeypatch) -> Path:
+    """Isolate kernel artifacts while reusing the session's compiled BC."""
+    (tmp_path / "bc").symlink_to(require_bc / "bc", target_is_directory=True)
+    monkeypatch.setenv("CATLASS_DSL_CACHE_DIR", str(tmp_path))
+    return tmp_path
+
+
+@pytest.fixture
+def compiler_tlair() -> Any:
+    return _compiler_tlair

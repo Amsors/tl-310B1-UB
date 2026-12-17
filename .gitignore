@@ -1,0 +1,32 @@
+# The root repository tracks vendored dependencies as ordinary source files.
+.git/
+**/.git
+**/.gitmodules
+
+# Ascend JIT and graph outputs.
+kernel_meta/
+fusion_result.json
+/models/**/*.onnx
+*.om
+*.safetensors
+
+# Python and editor caches.
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.pkl_memoize_py3/
+.venv/
+/.vscode/
+
+# TileLang build and packaging outputs.
+/tilelang-ascend/build/
+/tilelang-ascend/dist/
+/tilelang-ascend/wheelhouse/
+/tilelang-ascend/tilelang/lib/
+/tilelang-ascend/tilelang.egg-info/
+
+# Local experiment outputs.
+/experiments/output/
+/experiments/raw/
+/experiments/tables/
+/experiments/figures/

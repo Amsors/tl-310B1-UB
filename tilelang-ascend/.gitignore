@@ -1,0 +1,117 @@
+# Compiled Object files
+*.slo
+*.lo
+*.o
+*.obj
+*.pyc
+
+# Precompiled Headers
+*.gch
+*.pch
+
+# emacs
+*~
+
+# vim
+*.swp
+*.swo
+
+debug/
+!tilelang-ascend/3rdparty/pto-isa/tests/
+!tilelang-ascend/3rdparty/pto-isa/tests/npu/
+!tilelang-ascend/3rdparty/pto-isa/tests/npu/kirinX90/
+!tilelang-ascend/3rdparty/pto-isa/tests/npu/kirinX90/src/
+!tilelang-ascend/3rdparty/pto-isa/tests/npu/kirinX90/src/st/
+!tilelang-ascend/3rdparty/pto-isa/tests/npu/kirinX90/src/st/testcase/
+!tilelang-ascend/3rdparty/pto-isa/tests/npu/kirinX90/src/st/testcase/tinsert
+!tilelang-ascend/3rdparty/pto-isa/tests/npu/kirinX90/src/st/testcase/tinsert_acc2vec
+build/
+dist/
+wheelhouse/
+__pycache__
+nnfusion.tar.gz
+
+# makeenv and test intermediate files
+tmp/
+
+venv/
+.vscode/
+.vs/
+.arts/
+
+# VisualGDB files
+VisualGDB/
+toolchain.cmake
+
+# docbuild artifacts
+doc/sphinx/build/*
+doc/doxygen/*.xml
+doc/doxygen/*.html
+doc/doxygen/man/*
+doc/doxygen/latex/*
+doc/doxygen/xml/*
+doc/doxygen/html/*
+
+# git merge
+*.orig
+\#*
+\.#*
+
+# idea
+.idea/*
+
+# python egg
+*.egg-info
+
+# Macos
+**/.DS_Store
+
+nnfusion_rt/
+models/frozenmodels/
+
+# log
+*.log
+
+# pkl
+*.pkl_*
+
+# .pytest_cache
+.pytest_cache
+
+# .hypothesis
+.hypothesis
+
+# .ruff_cache
+.ruff_cache
+
+# build sdist
+build_sdist/
+
+# exclude debug testing folder
+!testing/python/debug
+
+# ignore lib with develop mode
+tilelang/lib
+
+# tox
+.tox/
+
+# cython
+tilelang/jit/adapter/cython/.cycache
+
+# cache directory for clangd
+.cache/
+
+examples/torch_tl_ascend/src/torch_tl_ascend/*.so
+examples/torch_tl_ascend/src/torch_tl_ascend/op_source/*.py
+!examples/torch_tl_ascend/src/torch_tl_ascend/op_source/__init__.py
+examples/torch_tl_ascend/demo_libtorch/lib/*.so
+
+docs/notebook/*.so
+docs/notebook/*.cpp
+
+.agents/reports
+
+# gemm_aot AOT build output
+examples/gemm_aot/kernel_lib.so
+
