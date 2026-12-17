@@ -6,6 +6,7 @@
  * \brief Memory planning for Ascend NPU
  */
 
+#include <algorithm>
 #include <iostream>
 #include <memory>
 #include <queue>
@@ -29,6 +30,7 @@
 
 #include "../op/ascend.h"
 #include "../op/builtin.h"
+#include "./common/ascend_ub_path.h"
 #include "./common/attr.h"
 #include "./common/collector.h"
 
@@ -48,6 +50,8 @@ static constexpr const char *kAscendMemoryPlanning =
     "tl.ascend_memory_planning";
 
 TVM_REGISTER_PASS_CONFIG_OPTION(kAscendMemoryPlanning, Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_strategy", String);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_path_steps", Integer);
 
 static size_t AlignUp(size_t value, size_t alignment) {
   return ((value + alignment - 1) / alignment) * alignment;
@@ -79,8 +83,26 @@ public:
                                .value();
     }
 
+    String ub_strategy =
+        ctx->GetConfig<String>("tl.ascend_ub_strategy", String("")).value();
+    ICHECK(ub_strategy.empty() || ub_strategy == "reuse" || ub_strategy == "compact" ||
+           ub_strategy == "inplace" || ub_strategy == "search")
+        << "Unknown tl.ascend_ub_strategy: " << ub_strategy;
+    bool auto_sync = ctx->GetConfig<Bool>("tl.ascend_auto_sync", Bool(false)).value();
+    int64_t path_steps =
+        ctx->GetConfig<Integer>("tl.ascend_ub_path_steps", Integer(0)).value()->value;
+    ICHECK(path_steps >= 0 && path_steps <= 262144 &&
+           (path_steps == 0 || ub_strategy == "search"))
+        << "tl.ascend_ub_path_steps requires search and a budget in [0, 262144]";
     AscendMemoryPlanner planner(f, external_address_map, external_shape_map,
-                                auto_ascend_memory_planning);
+                                auto_ascend_memory_planning, ub_strategy, auto_sync, path_steps);
+    // An explicit zero distinguishes a UB-free kernel from the legacy path.
+    if (!ub_strategy.empty()) {
+      fn_attr->dict.Set("tl.ascend_ub_bytes", Integer(planner.UBBytes()));
+      fn_attr->dict.Set("tl.ascend_ub_live_bytes", Integer(planner.UBLiveBytes()));
+      if (path_steps)
+        fn_attr->dict.Set("tl.ascend_ub_path_iterations", Integer(planner.PathIterations()));
+    }
     auto address_map = planner.GetAddressMap();
     auto buffer_sizes = planner.GetBufferSizes();
 
@@ -106,8 +128,11 @@ private:
     explicit AscendMemoryPlanner(const PrimFunc &func,
                                  Map<Var, PrimExpr> external_address_map,
                                  Map<Var, Array<PrimExpr>> external_shape_map,
-                                 bool auto_plan = false) {
-      memory_auto_plan = auto_plan;
+                                 bool auto_plan, String ub_strategy, bool auto_sync, int path_steps)
+        : memory_auto_plan(auto_plan), ub_strategy_(ub_strategy), auto_sync_(auto_sync),
+          path_steps_(path_steps) {
+      allow_inplace_ = ub_strategy_ == "inplace" &&
+                       func->GetAttr<String>("npu_platform").value_or(String("")) == "M300";
       // Preserve layouts needed by CalculateBufferSize.
       // PTO 4D shapes are [physical_M, physical_N, valid_M, valid_N].
       external_shape_map_ = external_shape_map;
@@ -119,6 +144,7 @@ private:
 
       SetPreAllocBuffer(external_address_map);
       SetTmpBuffers(external_shape_map);
+      CollectPaddedOperands(func->body);
 
       operator()(func->body);
       PlanMemory();
@@ -131,6 +157,10 @@ private:
     const std::unordered_map<const VarNode *, size_t> &GetBufferSizes() const {
       return buffer_sizes_;
     }
+
+    int64_t UBBytes() const { return ub_bytes_; }
+    int64_t UBLiveBytes() const { return ub_live_bytes_; }
+    int PathIterations() const { return path_iterations_; }
 
   private:
     struct StorageEntry {
@@ -162,6 +192,15 @@ private:
     void TrackBufferTouch(const VarNode *buf) {
       auto it = alloc_info_.find(buf);
       if (it != alloc_info_.end() && it->second.alloc) {
+        if (!ub_strategy_.empty() && buffer_scopes_.count(buf) &&
+            buffer_scopes_.at(buf) == "shared.ub") {
+          auto &use = ub_lifetimes_.try_emplace(buf, UBUse{ub_phase_, ub_phase_}).first->second;
+          use.end = ub_phase_;
+          // A subsequent access disqualifies the proposed last read.
+          if (allow_inplace_)
+            ub_successor_.erase(buf);
+          return;
+        }
         if (IsNPUSharedMemory(GetRef<Var>(buf))) {
           scope_.back().touched.push_back(buf);
 
@@ -207,6 +246,8 @@ private:
       StmtExprVisitor::VisitStmt_(op);
 
       TrackBufferTouch(op->buffer->data.get());
+      if (auto_sync_ && !ub_strategy_.empty() && !ub_control_depth_)
+        ++ub_phase_;
 
       StmtEntry e = scope_.back();
       scope_.pop_back();
@@ -217,9 +258,65 @@ private:
       }
     }
 
+    // Accept only the FP32 count forms used in M300 kernels. Partial slices,
+    // strided variants, repeated operands and fixed addresses are excluded.
+    const VarNode *FullUBOperand(const PrimExpr &expr, int64_t count, int mask) const {
+      const auto *ptr = expr.as<CallNode>();
+      if (!ptr || !ptr->op.same_as(builtin::tvm_access_ptr()) || ptr->args.size() != 5)
+        return nullptr;
+      const auto *buf = ptr->args[1].as<VarNode>();
+      const auto *extent = ptr->args[3].as<IntImmNode>();
+      const auto *access = ptr->args[4].as<IntImmNode>();
+      if (!buf || !extent || !access || extent->value != count || access->value != mask ||
+          !is_zero(ptr->args[2]) || ptr->args[0].dtype() != DataType::Float(32) ||
+          !buffer_scopes_.count(buf) || buffer_scopes_.at(buf) != "shared.ub" ||
+          pre_alloc_buffer_.count(buf->name_hint))
+        return nullptr;
+      const auto *alloc = alloc_info_.at(buf).alloc;
+      if (alloc->dtype != DataType::Float(32) || alloc->ConstantAllocationSize() != count ||
+          buffer_sizes_.at(buf) != static_cast<size_t>(count) * 4)
+        return nullptr;
+      return buf;
+    }
+
+    using UBPair = std::pair<const VarNode *, const VarNode *>;
+    UBPair InplaceCandidate(const CallNode *call) const {
+      if (!call || call->args.size() != 4 ||
+          !(call->op.same_as(ascend_add()) || call->op.same_as(ascend_div())))
+        return {};
+      const auto *count = call->args[3].as<IntImmNode>();
+      if (!count || count->value <= 0)
+        return {};
+      const auto *dst = FullUBOperand(call->args[0], count->value, 2);
+      const auto *lhs = FullUBOperand(call->args[1], count->value, 1);
+      const auto *rhs = FullUBOperand(call->args[2], count->value, 1);
+      if (!dst || !lhs || !rhs || lhs == rhs || dst == lhs || dst == rhs ||
+          ub_lifetimes_.count(dst) || !ub_lifetimes_.count(lhs))
+        return {};
+      // Other asynchronous readers of lhs must have drained before a write.
+      if (ub_lifetimes_.at(lhs).end == ub_phase_)
+        return {};
+      return {lhs, dst};
+    }
+
     void VisitStmt_(const EvaluateNode *op) final {
+      const auto *call = op->value.as<CallNode>();
+      UBPair candidate{};
+      if (allow_inplace_ && !ub_control_depth_)
+        candidate = InplaceCandidate(call);
       scope_.push_back(StmtEntry());
       StmtExprVisitor::VisitStmt_(op);
+      if (candidate.first)
+        ub_successor_[candidate.first] = candidate.second;
+
+      // AscendSyncInsert orders overlapping physical ranges when enabled.
+      // With manual sync, even a textually dead tile may still be in flight.
+      if (!ub_strategy_.empty() && !ub_control_depth_) {
+        if (auto_sync_ || (call && call->op.same_as(ascend_pipe_barrier()) &&
+                           call->args.size() == 1 && call->args[0].as<StringImmNode>() &&
+                           call->args[0].as<StringImmNode>()->value == "ALL"))
+          ++ub_phase_;
+      }
 
       StmtEntry e = scope_.back();
       scope_.pop_back();
@@ -248,7 +345,7 @@ private:
     }
 
     // Cal Scope level and save linear stmt event
-    template <typename T> void VisitNewScope(const T *op) {
+    template <typename T> void VisitNewScope(const T *op, bool atomic_region = false) {
       scope_.push_back(StmtEntry());
       StmtEntry e;
       e.stmt = op;
@@ -256,7 +353,12 @@ private:
       int64_t begin_index = static_cast<int64_t>(linear_seq_.size());
 
       linear_seq_.push_back(e);
+      // A barrier on a conditional path or in a zero-trip loop may not run.
+      // Keep the entire region in one phase, including loop-carried values.
+      // A pointer let can also extend a buffer's use through an alias.
+      ub_control_depth_ += atomic_region;
       StmtExprVisitor::VisitStmt_(op);
+      ub_control_depth_ -= atomic_region;
 
       e.touched = std::move(scope_.back().touched);
       scope_.pop_back();
@@ -268,20 +370,24 @@ private:
     }
 
     void VisitStmt_(const AttrStmtNode *op) final { VisitNewScope(op); }
-    void VisitStmt_(const IfThenElseNode *op) final { VisitNewScope(op); }
+    void VisitStmt_(const IfThenElseNode *op) final { VisitNewScope(op, true); }
     void VisitStmt_(const ForNode *op) final {
       scope_level_++;
-      VisitNewScope(op);
+      VisitNewScope(op, true);
       scope_level_--;
     }
-    void VisitStmt_(const WhileNode *op) final { VisitNewScope(op); }
+    void VisitStmt_(const WhileNode *op) final { VisitNewScope(op, true); }
     void VisitStmt_(const AssertStmtNode *op) final { VisitNewScope(op); }
-    void VisitStmt_(const LetStmtNode *op) final { VisitNewScope(op); }
+    void VisitStmt_(const LetStmtNode *op) final {
+      VisitNewScope(op, op->var.dtype().is_handle());
+    }
 
     void SetPreAllocBuffer(Map<Var, PrimExpr> external_address_map) {
       for (const auto &kv : external_address_map) {
         const VarNode *buf = kv.first.get();
-        int64_t addr_offset = kv.second.as<IntImmNode>()->value;
+        const auto *address = kv.second.as<IntImmNode>();
+        ICHECK(address) << "Expected a constant address for " << buf->name_hint;
+        int64_t addr_offset = address->value;
         if (pre_alloc_buffer_.count(buf->name_hint)) {
           LOG(FATAL) << "Buffer " << buf->name_hint
                      << " already been allocated.";
@@ -317,7 +423,9 @@ private:
       }
 
       for (const auto &scope_kv : scope_groups) {
-        if (memory_auto_plan)
+        if (scope_kv.first == "shared.ub" && !ub_strategy_.empty())
+          PlanUB();
+        else if (memory_auto_plan)
           PlanMemoryForScope(scope_kv.first, scope_kv.second);
         else
           PlanMemoryForScopeLinear(scope_kv.first, scope_kv.second);
@@ -655,7 +763,219 @@ private:
 
       LiveInterval(const VarNode *buf, int64_t s, int64_t e, size_t sz)
           : buffer(buf), start(s), end(e), size(sz) {}
+
+      bool Intersects(const LiveInterval &other) const {
+        return start <= other.end && other.start <= end;
+      }
     };
+
+    // The blocked ranges are always inspected in address order, independent
+    // of the scheduling order. Endpoints are inclusive in time: operands of
+    // the same operation must never be accidentally coalesced.
+    struct UBPlacement {
+      LiveInterval interval;
+      size_t offset;
+      size_t End() const { return offset + interval.size; }
+    };
+
+    struct UBLayout {
+      std::vector<UBPlacement> placed;
+      size_t bytes{0};
+
+      size_t FirstFit(const LiveInterval &tile, int64_t fixed = -1) const {
+        size_t offset = fixed < 0 ? 0 : static_cast<size_t>(fixed);
+        for (const auto &other : placed) {
+          if (offset + tile.size <= other.offset)
+            break;
+          if (!tile.Intersects(other.interval))
+            continue;
+          if (offset < other.End()) {
+            ICHECK_LT(fixed, 0) << "Overlapping fixed UB buffers: " << tile.buffer->name_hint
+                                << " and " << other.interval.buffer->name_hint;
+            offset = other.End();
+          }
+        }
+        return offset;
+      }
+
+      void Insert(const LiveInterval &tile, size_t offset) {
+        bytes = std::max(bytes, offset + tile.size);
+        auto it = std::lower_bound(placed.begin(), placed.end(), offset,
+                                   [](const UBPlacement &p, size_t pos) { return p.offset < pos; });
+        placed.insert(it, {tile, offset});
+      }
+    };
+
+    // The first tile that does not fit identifies a prefix whose placement
+    // needs to change. Move it earlier and retry. Two deterministic orders
+    // avoid exponential enumeration and bound the work even on infeasible IR.
+    static bool RepairUB(const UBLayout &reserved, std::vector<LiveInterval> tiles,
+                         size_t limit, bool by_end, UBLayout *result) {
+      // One placement scans and inserts into a sorted array, so the work per
+      // attempt is quadratic in the number of tiles. Above the reference size
+      // keep the same upper bound on pair checks instead of skipping repair.
+      constexpr size_t kReferenceTiles = 32;
+      const size_t count = tiles.size() + reserved.placed.size();
+      size_t attempts = by_end ? 256 : 2048;
+      if (count > kReferenceTiles)
+        attempts = attempts * kReferenceTiles * kReferenceTiles / count / count;
+      if (attempts == 0)
+        return false;
+      if (by_end)
+        std::stable_sort(tiles.begin(), tiles.end(),
+                         [](const auto &a, const auto &b) { return a.end < b.end; });
+
+      for (size_t step = 0; step < attempts; ++step) {
+        UBLayout layout = reserved;
+        size_t i = 0;
+        for (; i < tiles.size(); ++i) {
+          const auto &tile = tiles[i];
+          size_t offset = layout.FirstFit(tile);
+          if (offset + tile.size > limit)
+            break;
+          layout.Insert(tile, offset);
+        }
+        if (i == tiles.size()) {
+          *result = std::move(layout);
+          return true;
+        }
+        if (i == 0)
+          return false; // Fixed addresses alone block this tile.
+        if (by_end) {
+          auto here = tiles.begin() + i;
+          std::rotate(tiles.begin() + step % i, here, here + 1);
+        } else {
+          std::swap(tiles[i], tiles[i - 1 - step % i]);
+        }
+      }
+      return false;
+    }
+
+    void PlanUB() {
+      const size_t limit = memory_limits_.at("shared.ub");
+      UBLayout reserved;
+      size_t fixed_bytes = 0;
+      std::vector<LiveInterval> tiles;
+      std::unordered_set<const VarNode *> merged;
+      for (const auto &pair : ub_successor_)
+        merged.insert(pair.second);
+      // Preserve declaration order to break ties deterministically.
+      for (const VarNode *buf : origin_buffer) {
+        if (buffer_scopes_.at(buf) != "shared.ub" || merged.count(buf))
+          continue;
+        size_t size = buffer_sizes_.at(buf);
+        auto fixed = pre_alloc_buffer_.find(buf->name_hint);
+        if (fixed != pre_alloc_buffer_.end()) {
+          int64_t offset = fixed->second;
+          ICHECK(offset >= 0 && offset % 32 == 0 && static_cast<size_t>(offset) <= limit &&
+                 size <= limit - offset)
+              << "Invalid fixed UB address for " << buf->name_hint << ": " << offset;
+          LiveInterval pinned{buf, 0, ub_phase_, size};
+          reserved.Insert(pinned, reserved.FirstFit(pinned, offset));
+          fixed_bytes += size;
+          continue;
+        }
+        auto use = ub_lifetimes_.find(buf);
+        if (use == ub_lifetimes_.end())
+          tiles.emplace_back(buf, 0, ub_phase_, size);
+        else {
+          const VarNode *last = buf;
+          while (ub_successor_.count(last))
+            last = ub_successor_.at(last);
+          tiles.emplace_back(buf, use->second.start, ub_lifetimes_.at(last).end, size);
+        }
+      }
+
+      // Peak simultaneous live bytes bound every valid layout from below.
+      ub_live_bytes_ = fixed_bytes;
+      for (const auto &tile : tiles) {
+        size_t live = fixed_bytes;
+        for (const auto &other : tiles)
+          if (other.start <= tile.start && tile.start <= other.end)
+            live += other.size;
+        ub_live_bytes_ = std::max(ub_live_bytes_, live);
+      }
+
+      const size_t lower_bound = std::max(ub_live_bytes_, reserved.bytes);
+      // The optional path search uses declaration order for reproducible
+      // vertex IDs. It does not model fixed offsets.
+      std::vector<LiveInterval> path_tiles;
+      if (path_steps_ && reserved.placed.empty() && tiles.size() <= AscendUBPathSearch::kMaxTiles)
+        path_tiles = tiles;
+      UBLayout best;
+      auto try_layout = [&]() {
+        UBLayout layout = reserved;
+        for (const auto &tile : tiles)
+          layout.Insert(tile, layout.FirstFit(tile));
+        if (best.placed.empty() || layout.bytes < best.bytes)
+          best = std::move(layout);
+      };
+      auto try_order = [&](auto compare) {
+        std::stable_sort(tiles.begin(), tiles.end(), compare);
+        try_layout();
+      };
+      try_order([](const auto &a, const auto &b) { return a.start < b.start; });
+      if (ub_strategy_ != "reuse" && best.bytes > lower_bound) {
+        try_order([](const auto &a, const auto &b) { return a.size > b.size; });
+      }
+      if (ub_strategy_ != "reuse" && best.bytes > lower_bound) {
+        // Give the least flexible tiles first choice of addresses. Weight
+        // each interfering tile by its footprint, even for short overlaps.
+        std::unordered_map<const VarNode *, size_t> pressure;
+        for (const auto &tile : tiles)
+          for (const auto &other : tiles)
+            if (tile.Intersects(other))
+              pressure[tile.buffer] += other.size;
+        try_order([&](const auto &a, const auto &b) {
+          return pressure.at(a.buffer) > pressure.at(b.buffer);
+        });
+        // Only retry an overflow that fragmentation could explain. Defer
+        // one high-pressure tile at a time, keeping the other tiles ordered.
+        // Bound the number of layouts independently of the kernel size.
+        constexpr size_t kMaxRetries = 16;
+        if (lower_bound <= limit && best.bytes > limit) {
+          for (size_t i = 0; i + 1 < tiles.size() && i < kMaxRetries; ++i) {
+            auto first = tiles.begin() + i;
+            std::rotate(first, first + 1, tiles.end());
+            try_layout();
+            if (best.bytes <= limit)
+              break;
+            std::rotate(first, tiles.end() - 1, tiles.end());
+          }
+        }
+      }
+      if (ub_strategy_ == "search" && best.bytes > limit && lower_bound <= limit) {
+        // Try interference order first, then restart in last-use order.
+        if (!RepairUB(reserved, tiles, limit, false, &best))
+          RepairUB(reserved, tiles, limit, true, &best);
+        if (best.bytes > limit && !path_tiles.empty()) {
+          AscendUBPathSearch::Values offsets{};
+          path_iterations_ = AscendUBPathSearch().Run(path_tiles, limit, path_steps_, &offsets);
+          if (path_iterations_ > 0) {
+            UBLayout layout;
+            for (size_t i = 0; i < path_tiles.size(); ++i) {
+              // Recheck each proposed address before passing it to codegen.
+              size_t addr = layout.FirstFit(path_tiles[i], offsets[i]);
+              ICHECK_EQ(addr % 32, 0);
+              layout.Insert(path_tiles[i], addr);
+            }
+            best = std::move(layout);
+          }
+        }
+      }
+      ICHECK_LE(best.bytes, limit) << "UB layout exceeds budget: " << best.bytes
+                                   << " bytes, lower bound " << lower_bound
+                                   << ", limit " << limit;
+      ub_bytes_ = best.bytes;
+      for (const auto &placement : best.placed) {
+        const VarNode *buf = placement.interval.buffer;
+        address_map_[buf] = placement.offset;
+        while (ub_successor_.count(buf)) {
+          buf = ub_successor_.at(buf);
+          address_map_[buf] = placement.offset;
+        }
+      }
+    }
 
     struct Allocation {
       const VarNode *buffer;
@@ -924,6 +1244,31 @@ private:
       std::unordered_map<const VarNode *, const LiveInterval *> buffer_map_;
     };
 
+    // Index tail operations once. Traversing the entire allocation body
+    // for each buffer repeatedly visits the same nested statements.
+    void CollectPaddedOperands(const Stmt &body) {
+      PostOrderVisit(body, [&](const ObjectRef &node) {
+        const auto *call = node.as<CallNode>();
+        if (!call)
+          return;
+        size_t operand;
+        if (call->args.size() == 9 && (call->op.same_as(ascend_tail_compare()) ||
+                                       call->op.same_as(ascend_tail_compare_scalar()))) {
+          operand = 0;
+        } else if ((call->args.size() == 12 || call->args.size() == 13) &&
+                   call->op.same_as(ascend_tail_broadcast())) {
+          operand = 2;
+        } else {
+          return;
+        }
+        const auto *ptr = call->args[operand].as<CallNode>();
+        if (!ptr || !ptr->op.same_as(builtin::tvm_access_ptr()) || ptr->args.size() < 2)
+          return;
+        if (const auto *buf = ptr->args[1].as<VarNode>())
+          padded_operands_[buf].push_back(call);
+      });
+    }
+
     size_t CalculateBufferSize(const AllocateNode *alloc) {
       size_t size_elements = 1;
       auto shape_it = external_shape_map_.find(alloc->buffer_var);
@@ -949,66 +1294,29 @@ private:
       size_t size_bits =
           size_elements * alloc->dtype.bits() * alloc->dtype.lanes();
       size_t size_bytes = (size_bits + 7) / 8;
-      // A packed compare Buffer is logically [rows, ceil(cols/8)], but the
-      // AscendC vector/MTE contracts consume one 32-byte UB data block per
-      // predicate row.  Preserve the logical shape used by access_ptr and GM
-      // copies while reserving the larger physical backing store.
-      if (alloc->dtype == DataType::UInt(8)) {
-        size_t aligned_cmp_bytes = 0;
-        PostOrderVisit(alloc->body, [&](const ObjectRef &node) {
-          const auto *call = node.as<CallNode>();
-          if (call == nullptr ||
-              (!call->op.same_as(ascend_tail_compare()) &&
-               !call->op.same_as(ascend_tail_compare_scalar())) ||
-              call->args.size() != 9) {
-            return;
-          }
-          const auto *ptr = call->args[0].as<CallNode>();
-          if (ptr == nullptr || !ptr->op.same_as(builtin::tvm_access_ptr()) ||
-              ptr->args.size() < 2 ||
-              ptr->args[1].as<VarNode>() != alloc->buffer_var.get()) {
-            return;
-          }
+      auto padded = padded_operands_.find(alloc->buffer_var.get());
+      if (padded == padded_operands_.end())
+        return AlignUp(size_bytes, 32);
+
+      // Packed compare results and short row-broadcast sources occupy
+      // one 32-byte block per row, regardless of the logical access shape.
+      for (const auto *call : padded->second) {
+        if (call->op.same_as(ascend_tail_broadcast())) {
+          const bool has_tmp = call->args[3].as<CallNode>() != nullptr;
+          const size_t shape_index = has_tmp ? 5 : 4;
+          const auto *rows = call->args[shape_index + 2].as<IntImmNode>();
+          const auto *cols = call->args[shape_index + 3].as<IntImmNode>();
+          ICHECK(rows && cols) << "tail broadcast source shape must be static";
+          const size_t row_bits = static_cast<size_t>(cols->value) *
+                                  alloc->dtype.bits() * alloc->dtype.lanes();
+          if (rows->value > 0 && (row_bits + 7) / 8 < 32)
+            size_bytes = std::max(size_bytes, static_cast<size_t>(rows->value) * 32);
+        } else if (alloc->dtype == DataType::UInt(8)) {
           const auto *rows = call->args[6].as<IntImmNode>();
           ICHECK(rows) << "tail compare physical rows must be static";
-          aligned_cmp_bytes = std::max(aligned_cmp_bytes,
-                                       static_cast<size_t>(rows->value) * 32);
-        });
-        size_bytes = std::max(size_bytes, aligned_cmp_bytes);
+          size_bytes = std::max(size_bytes, static_cast<size_t>(rows->value) * 32);
+        }
       }
-      // A tail row-broadcast source such as [rows, 1] has one 32-byte UB block
-      // per GM->UB burst. Preserve the logical shape used by access_ptr while
-      // reserving the complete physical row-padded backing store.
-      size_t padded_broadcast_bytes = 0;
-      PostOrderVisit(alloc->body, [&](const ObjectRef &node) {
-        const auto *call = node.as<CallNode>();
-        if (call == nullptr || !call->op.same_as(ascend_tail_broadcast()) ||
-            (call->args.size() != 12 && call->args.size() != 13)) {
-          return;
-        }
-        const auto *ptr = call->args[2].as<CallNode>();
-        if (ptr == nullptr || !ptr->op.same_as(builtin::tvm_access_ptr()) ||
-            ptr->args.size() < 2 ||
-            ptr->args[1].as<VarNode>() != alloc->buffer_var.get()) {
-          return;
-        }
-        const bool has_tmp = call->args[3].as<CallNode>() != nullptr;
-        const size_t dim_index = has_tmp ? 4 : 3;
-        const size_t shape_index = dim_index + 1;
-        const auto *rows = call->args[shape_index + 2].as<IntImmNode>();
-        const auto *cols = call->args[shape_index + 3].as<IntImmNode>();
-        ICHECK(rows && cols) << "tail broadcast source shape must be static";
-        // Bit-exact row footprint (see the sub-byte note above); identical to
-        // cols * dtype.bytes() for every non-sub-byte dtype.
-        const size_t row_bits = static_cast<size_t>(cols->value) *
-                                alloc->dtype.bits() * alloc->dtype.lanes();
-        const size_t row_bytes = (row_bits + 7) / 8;
-        if (rows->value > 0 && row_bytes < 32) {
-          padded_broadcast_bytes = std::max(
-              padded_broadcast_bytes, static_cast<size_t>(rows->value) * 32);
-        }
-      });
-      size_bytes = std::max(size_bytes, padded_broadcast_bytes);
       return AlignUp(size_bytes, 32);
     }
 
@@ -1029,6 +1337,7 @@ private:
         buffer_scopes_; // buffer scope(UB/L1..)
     std::unordered_map<const VarNode *, size_t>
         buffer_sizes_; // buffer bytes size
+    std::unordered_map<const VarNode *, std::vector<const CallNode *>> padded_operands_;
     // Layout map used to size PTO 4D tiles by physical footprint.
     Map<Var, Array<PrimExpr>> external_shape_map_;
     std::unordered_map<const VarNode *, size_t>
@@ -1055,6 +1364,21 @@ private:
 
     size_t scope_level_{0};
     bool memory_auto_plan{false};
+    String ub_strategy_;
+    bool auto_sync_;
+    int path_steps_;
+    int path_iterations_{0};
+    bool allow_inplace_{false};
+    std::unordered_map<const VarNode *, const VarNode *> ub_successor_;
+    int ub_control_depth_{0};
+    int64_t ub_phase_{0};
+    struct UBUse {
+      int64_t start;
+      int64_t end;
+    };
+    std::unordered_map<const VarNode *, UBUse> ub_lifetimes_;
+    size_t ub_bytes_{0};
+    size_t ub_live_bytes_{0};
   };
 };
 

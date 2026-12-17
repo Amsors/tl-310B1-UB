@@ -44,6 +44,17 @@ class PassConfigKey(str, Enum):
     TL_ASCEND_MEMORY_PLANNING = "tl.ascend_memory_planning"
     """Enable/disable TileLang AscendMemoryPlanning pass. Default: False"""
 
+    TL_ASCEND_UB_STRATEGY = "tl.ascend_ub_strategy"
+    """Override UB placement with 'reuse' (first fit), 'compact' (also try size and
+    interference order), 'search' (bounded reordering on compact overflow)
+    or 'inplace' (compact with M300 full FP32 Add/Div coalescing).
+    The empty string follows TL_ASCEND_MEMORY_PLANNING. Manual-sync kernels need
+    full barriers for reuse. M300 AscendC requests the planned span from InitBuffer."""
+
+    TL_ASCEND_UB_PATH_STEPS = "tl.ascend_ub_path_steps"
+    """Optional critical path search after 'search' fails. Disabled at 0 (default).
+    Allows up to 262144 iterations for at most 64 UB tiles without fixed offsets."""
+
     TL_ASCEND_AUTO_CV_COMBINE = "tl.ascend_auto_cv_combine"
     """Enable/disable TileLang CombineCV pass. Default: True.
 
@@ -123,6 +134,10 @@ _TARGET_PASS_DEFAULTS: dict[str, dict[str, bool]] = {
     },
 }
 
+# A process-wide experiment setting lets existing JIT workloads use the same
+# policy without mutating individual decorators or invalidating their local caches.
+_UB_STRATEGY = environ.get("TL_ASCEND_UB_STRATEGY", "")
+
 
 def _resolve_target_model(target: str | Target) -> str:
     """Extract the effective target model string from a target argument.
@@ -176,6 +191,8 @@ def _apply_target_pass_defaults(
 
     model = _resolve_target_model(target)
     effective = "ascendc" if model in ("auto", "") else model
+    if effective == "ascendc" and _UB_STRATEGY:
+        configs.setdefault(PassConfigKey.TL_ASCEND_UB_STRATEGY.value, _UB_STRATEGY)
     defaults = _TARGET_PASS_DEFAULTS.get(effective, {})
 
     for key_str, val in defaults.items():

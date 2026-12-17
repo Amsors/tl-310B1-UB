@@ -917,6 +917,13 @@ void CodeGenTileLangAscend::PreFunctionBody(const PrimFunc &f) {
     l0c_size = ASCEND_A2A3_L0C_SIZE;
     ub_size = ASCEND_A2A3_UB_SIZE;
   }
+  if (this->platform_ == "M300") {
+    if (auto planned = f->GetAttr<Integer>("tl.ascend_ub_bytes")) {
+      ICHECK_GE(planned.value()->value, 0);
+      ICHECK_LE(planned.value()->value, ub_size);
+      ub_size = static_cast<int>(planned.value()->value);
+    }
+  }
 
   this->PrintIndent();
   stream << "AscendC::TBuf<AscendC::TPosition::A2> ascend_l0a;\n";
@@ -935,10 +942,12 @@ void CodeGenTileLangAscend::PreFunctionBody(const PrimFunc &f) {
   stream << "AscendC::TBuf<AscendC::TPosition::CO1> ascend_l0c; "
             "pipe.InitBuffer(ascend_l0c, "
          << l0c_size << ");\n";
-  this->PrintIndent();
-  stream << "AscendC::TBuf<AscendC::TPosition::VECCALC> ascend_ub; "
-            "pipe.InitBuffer(ascend_ub, "
-         << ub_size << ");\n";
+  if (ub_size > 0) {
+    this->PrintIndent();
+    stream << "AscendC::TBuf<AscendC::TPosition::VECCALC> ascend_ub; "
+              "pipe.InitBuffer(ascend_ub, "
+           << ub_size << ");\n";
+  }
 
   this->PrintIndent();
   stream << "pipe.Destroy();\n";
