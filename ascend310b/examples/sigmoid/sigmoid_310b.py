@@ -6,11 +6,6 @@ import tilelang.language as T
 import torch
 import torch_npu  # noqa: F401
 
-tilelang.cache.clear_cache()
-
-M, N = 1024, 1024
-block_M, block_N = 64, 128  # 3 * 64*128*4B = 96KB UB per block (< 248KB)
-
 
 @tilelang.jit(out_idx=[-1])
 def sigmoid(M, N, block_M, block_N, dtype="float"):
@@ -42,16 +37,19 @@ def sigmoid(M, N, block_M, block_N, dtype="float"):
     return main
 
 
-func = sigmoid(M, N, block_M, block_N)
+if __name__ == "__main__":
+    tilelang.cache.clear_cache()
+    example_shape = (1024, 1024)
+    func = sigmoid(*example_shape, 64, 128)
 
-torch.manual_seed(0)
-a = torch.randn(M, N).npu()
-torch.npu.synchronize()
-print("init successful!")
+    torch.manual_seed(0)
+    a = torch.randn(*example_shape).npu()
+    torch.npu.synchronize()
+    print("init successful!")
 
-c = func(a)
-ref_c = torch.sigmoid(a.cpu())
-diff = (c.cpu() - ref_c).abs()
-print(f"max diff: {diff.max().item():.6f}")
-torch.testing.assert_close(c.cpu(), ref_c, rtol=1e-2, atol=1e-2)
-print("Kernel Output Match!")
+    c = func(a)
+    ref_c = torch.sigmoid(a.cpu())
+    diff = (c.cpu() - ref_c).abs()
+    print(f"max diff: {diff.max().item():.6f}")
+    torch.testing.assert_close(c.cpu(), ref_c, rtol=1e-2, atol=1e-2)
+    print("Kernel Output Match!")

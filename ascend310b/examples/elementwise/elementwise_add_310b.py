@@ -4,9 +4,6 @@ import tilelang.language as T
 import torch
 import torch_npu  # noqa: F401
 
-M, N = 1024, 1024
-block_M, block_N = 64, 128  # 3 * 64*128*4B = 96KB UB per block (< 248KB)
-
 
 @tilelang.jit(out_idx=[-1])
 def vec_add(M, N, block_M, block_N, dtype="float"):
@@ -37,17 +34,19 @@ def vec_add(M, N, block_M, block_N, dtype="float"):
     return main
 
 
-func = vec_add(M, N, block_M, block_N)
+if __name__ == "__main__":
+    example_shape = (1024, 1024)
+    func = vec_add(*example_shape, 64, 128)
 
-torch.manual_seed(0)
-a = torch.randn(M, N).npu()
-b = torch.randn(M, N).npu()
-torch.npu.synchronize()
-print("init successful!")
+    torch.manual_seed(0)
+    a = torch.randn(*example_shape).npu()
+    b = torch.randn(*example_shape).npu()
+    torch.npu.synchronize()
+    print("init successful!")
 
-c = func(a, b)
-# CANN 8.0 + GE_INIT_DISABLE=1: torch_npu aclnn ops (a + b on NPU) cannot
-# initialize GE; compute the reference on CPU instead.
-ref_c = a.cpu() + b.cpu()
-torch.testing.assert_close(c.cpu(), ref_c, rtol=1e-2, atol=1e-2)
-print("Kernel Output Match!")
+    c = func(a, b)
+    # CANN 8.0 + GE_INIT_DISABLE=1: torch_npu aclnn ops (a + b on NPU) cannot
+    # initialize GE; compute the reference on CPU instead.
+    ref_c = a.cpu() + b.cpu()
+    torch.testing.assert_close(c.cpu(), ref_c, rtol=1e-2, atol=1e-2)
+    print("Kernel Output Match!")
