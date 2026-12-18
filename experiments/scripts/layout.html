@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>UB 地址对照 · Ascend 310B1</title>
+<style>
+*{box-sizing:border-box}
+:root{--ink:#182738;--muted:#506376;--line:#dce3ea;--orange:#c47a28;--teal:#00776a;--base:#f4f6f8}
+body{margin:0;background:var(--base);color:var(--ink);font:15px/1.6 system-ui,"Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+main{max-width:1120px;margin:auto;padding:32px 26px 48px}
+header,.line,.legend,.metrics{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+header{justify-content:space-between}
+h1,h2,p{margin:0}
+h1{letter-spacing:.01em;font-size:clamp(24px,4vw,34px)}
+h2{font-size:18px}
+.kicker{font:600 12px/1.8 monospace;letter-spacing:.1em;color:var(--teal)}
+small,p,.legend{color:var(--muted);font-size:14px}
+label{display:grid;gap:6px;font-weight:600;font-size:14px}
+select,button{color:inherit;background:white;font:inherit;cursor:pointer}
+select{border:1px solid #b4c1cc;border-radius:6px;padding:10px 34px 10px 12px;min-width:0;max-width:100%}
+button{border:0;border-radius:5px;padding:8px 19px;font-weight:600}
+nav{display:flex;flex-wrap:wrap;padding:4px;border:1px solid var(--line);border-radius:8px;background:white}
+nav [aria-pressed=true]{background:#21354a;color:white}
+.panel{background:white;border:1px solid var(--line);border-radius:12px;padding:22px;margin-top:20px}
+.controls{display:grid;grid-template-columns:1fr 1fr 2fr;gap:16px}
+.metric{min-width:0}
+.metrics{display:grid;grid-template-columns:repeat(3,1fr);margin:22px 0 0;align-items:start}
+strong,.nums,.barname{font-variant-numeric:tabular-nums}
+.metric strong{display:block;font-size:clamp(20px,3vw,29px);line-height:1.35}
+.metric p{font:13px/1.8 monospace;overflow-wrap:anywhere}
+#gain{color:var(--teal)}
+#gain.increase{color:#a05b11}
+#gain.same{color:var(--muted)}
+.controls label{min-width:0}
+summary{font-weight:600;cursor:pointer;margin-top:10px}
+details p{margin:6px 0}
+hr{border:0;border-bottom:1px solid var(--line);margin:20px 0}
+.legend{margin:8px 0 14px;justify-content:space-between}
+.key{display:inline-flex;align-items:center;gap:8px}
+.key:before{content:"";height:9px;width:18px;border-radius:2px;background:var(--orange)}
+.key:last-child:before{background:var(--teal)}
+.grid{display:grid;grid-template-columns:minmax(100px,1fr) minmax(125px,4fr) minmax(142px,1.3fr);gap:14px;align-items:center}
+.axis{color:var(--muted);font-size:12px;margin-top:14px}
+.tick{display:flex;justify-content:space-between}
+#rows{margin:5px 0 12px;border-bottom:1px solid var(--line)}
+.entry{position:relative;width:100%;padding:6px 0;border-top:1px solid #edf1f4;text-align:left;border-radius:0}
+.entry:hover,.entry[aria-pressed=true]{background:#e3f4f1}
+.entry.overlap{background:#f1faf8}
+.track{height:30px;position:relative;background:repeating-linear-gradient(90deg,#dce5ea 0,#dce5ea 1px,transparent 1px,transparent 25%);border-right:1px solid var(--line)}
+.bar{height:9px;min-width:1px;position:absolute;border-radius:2px;top:4px;background:var(--orange)}
+.bar.b{top:17px;background:var(--teal)}
+.barname,.nums{font:13px/1.4 ui-monospace,monospace;overflow-wrap:anywhere}
+.nums{font-size:12px;color:var(--muted)}
+.nums span{display:block;white-space:nowrap}
+.nums span:last-child{color:var(--teal)}
+#info{background:#e8f5f3;padding:12px 15px;color:#06594f;border-radius:6px}
+#selection{font-size:14px;font-family:ui-monospace,monospace}
+#measured{margin-top:10px}
+#checked p{margin-top:8px}
+#checked strong{color:var(--teal)}
+#instances p{margin-top:8px}
+.plots{display:grid;grid-template-columns:1fr 1fr;gap:28px;margin:14px 0}
+.plots h3{font-size:15px;margin:0 0 6px}
+.plots small{display:block;min-height:46px}
+.effect{display:grid;grid-template-columns:60px minmax(0,1fr) 70px;gap:6px;align-items:center;width:100%;padding:5px 4px;font:13px/1.4 ui-monospace,monospace;text-align:left}
+.effect:nth-child(6){border-top:1px solid var(--line);margin-top:3px;border-radius:0}
+.effect:hover,.effect[aria-pressed=true]{background:#eef3f7}
+.ruler{position:relative;background:#f1f4f7;height:14px}
+.ruler:after{content:"";position:absolute;left:50%;height:100%;border-left:1px solid #728193}
+.effect .shift{position:absolute;height:10px;top:2px;border-radius:2px}
+.effect strong{text-align:right}
+#detail{padding:10px 12px;background:#f2f6fa;border-radius:6px;color:var(--ink)}
+footer{padding:16px 2px}
+:focus-visible{outline:3px solid #296dc1;outline-offset:2px}
+@media(max-width:720px){
+main{padding:20px 12px}.panel{padding:15px}.controls{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.controls label:last-child{grid-column:1/-1}
+.metrics{grid-template-columns:1fr 1fr}.metric:last-child{grid-column:1/-1}.grid{grid-template-columns:78px minmax(60px,1fr) 108px;gap:8px}.nums,.barname{font-size:11px}.legend{gap:5px}.axis{font-size:11px}
+nav{width:100%}nav button{flex:1 0 28%;padding:8px 3px;font-size:13px}
+.plots{grid-template-columns:1fr;gap:16px}.plots small{min-height:0;margin-bottom:6px}
+.tick span:nth-child(even){display:none}
+}
+@media(max-width:450px){
+.tick span:nth-child(3){display:none}
+.grid{grid-template-columns:62px minmax(50px,1fr) 108px;gap:6px}
+select{font-size:13px;padding:10px 4px 10px 8px}.metric small{font-size:12px}
+.key{font-size:12px;gap:5px}.key:before{width:14px;flex-shrink:0}
+button{padding:8px 14px}nav button{padding:8px 3px;font-size:12px}
+}
+</style>
+<main>
+<header><div><div class="kicker">ASCEND 310B1 &nbsp; / &nbsp; M300 &nbsp; / &nbsp; 实验 02</div>
+<h1>UB 地址对照</h1></div><nav id="models" aria-label="模型"></nav></header>
+<section class="panel">
+<div class="controls">
+<label>基线策略<select id="base"></select></label>
+<label>对照策略<select id="other"></select></label>
+<label>查看算子<select id="kernel"></select></label>
+</div>
+<div class="metrics" id="metrics" aria-live="polite">
+<div class="metric"><small>基线最大跨度（字节）</small><strong id="pa"></strong><p id="oa"></p></div>
+<div class="metric"><small>对照最大跨度（字节）</small><strong id="pb"></strong><p id="ob"></p></div>
+<div class="metric"><small>模型最大跨度变化</small><strong id="gain"></strong><small id="count"></small></div>
+</div>
+<p id="measured"></p>
+<p id="uncertainty"></p>
+<p id="replication"></p>
+<hr>
+<h2>所选算子的缓冲区位置</h2>
+<div id="selection"></div>
+<div class="legend"><span class="key" id="akey"></span><span class="key" id="bkey"></span></div>
+<p id="info" aria-live="polite"></p>
+<div class="grid axis"><div>缓冲区</div><div class="tick" id="ticks"></div><div>地址区间（字节）</div></div>
+<div id="rows"></div>
+<p>横轴表示相对于 UB 起点的字节偏移，区间包含左端点，排除右端点。点击缓冲区可查看对照策略中与它共用地址的其他缓冲区，再次点击取消选择。</p>
+</section>
+<section class="panel" id="checked" hidden>
+<h2 id="task"></h2>
+<p id="paired"></p>
+<p>首选结果与 CPU 一致的输入有 <strong id="agreement"></strong>。按真实标签核对，CPU 命中 <strong id="correct-cpu"></strong>，板端命中 <strong id="correct-npu"></strong>。</p>
+</section>
+<section class="panel" id="instances" hidden>
+<h2>重复加载相同代码，耗时会变吗？</h2>
+<p id="conditions"></p>
+<div class="plots" id="plots"></div>
+<p id="detail" aria-live="polite"></p>
+<p id="control"></p>
+</section>
+<footer><p>本图读取编译后的静态地址。共享地址的缓冲区可以在不同阶段使用同一片空间。模型最大跨度取各算子中最大的地址终点，不能由此推算延迟或整机内存占用。</p>
+<details><summary>如何理解这些策略</summary>
+<p><b>linear</b> 按声明顺序排布。<b>auto</b> 使用原有自动规划。这两条路径在 M300 上固定申请 196352 字节。</p>
+<p><b>reuse</b> 按生存期回收空间。<b>compact</b> 多试几种分配顺序，<b>search</b> 在超预算且下界允许时继续搜索。<b>inplace</b> 可以让满足条件的 FP32 加法、除法把结果写回第一个输入的位置。</p>
+<p>策略名中 <b>@</b> 后的数字是编译预算，单位为字节。BERT-Tiny 可以缩小 GELU 的分块宽度。ResNet-18 会先减少批归一化处理的行数，单行仍超限时再拆分通道。卷积图块可以按空间位置分批搬运，平均池化可以按通道分组。扩展分块实验把最大行数从 8 提高到 32，保留 8 行基线。</p>
+<p>Qwen 页只列使用 UB 的算子。同一操作的不同特化用源码摘要前七位区分。忽略申请量和地址偏移后，摘要不变的特化按完整摘要配对。重新分块的词表、缓存和递归核按功能配对。相同源码在下拉框合并为一项，核数仍按 JIT 缓存条目计算。</p>
+<p>每轮交错测量各配置，汇总这一轮的全部输入时间后再算相对变化。区间对各轮配对变化重采样 2000 次得到，只描述这块板本次测试的波动。每个标签页独立计时。</p>
+</details></footer>
+</main>
+<script type="application/json" id="data">__LAYOUT_DATA__</script>
+<script>
+"use strict";
+const el=id=>document.getElementById(id);
+const data=JSON.parse(el("data").textContent);
+const fmt=n=>n.toLocaleString("en-US");
+const text=(id,s)=>el(id).textContent=s;
+const make=(tag,cls,s)=>{const x=document.createElement(tag);x.className=cls;if(s!==undefined)x.textContent=s;return x};
+const opt=(id,list)=>el(id).replaceChildren(...list.map(v=>new Option(v,v)));
+const end=p=>p[0]+p[1];
+const range=p=>p?"["+p[0]+", "+end(p)+")":"—";
+const percent=x=>Math.abs(x)<.005?"0.00%":(x>0?"+":"")+x.toFixed(2)+"%";
+let model,chosen;
+function drawInstances(experiment){
+  el("instances").hidden=!experiment;
+  const plots=el("plots");
+  plots.replaceChildren();
+  if(!experiment)return;
+  const {arch,runs,repeats}=experiment,bert=arch==="bert";
+  const inputs=bert?"两个 512 行输入（重复词和真实段落）":"两张图片（dog1 和 astronaut）";
+  const extent=Math.max(1,Math.ceil(Math.max(...runs.flatMap(x=>x.layout.concat(x.tile)).map(x=>Math.abs(x.delta_pct)))));
+  text("conditions","独立对照，固定使用"+inputs+"，不随上方策略切换。① 和 ② 各测 "+repeats+" 轮，每遍分别加载三组相同的编译文件（D0、D1、D2）。每行比较同一组内的两种配置。横轴从 −"+extent+"% 到 +"+extent+"%，向左表示耗时缩短。");
+  const buttons=[];
+  for(const [key,title,note] of [
+    ["layout","只换布局","保持原分块，比较 inplace 与 linear。"],
+    ["tile","再改分块",bert?"保持 inplace，GELU 从 512 列缩至 256 列。":"保持 inplace 和 40960 字节峰值，批归一化从固定 8 行放宽至最多 32 行。"]
+  ]){
+    const plot=make("div","");
+    plot.append(make("h3","",title),make("small","",note));
+    runs.forEach((run,i)=>run[key].forEach((item,j)=>{
+      const label=(i?"②":"①")+" D"+j, value=item.delta_pct;
+      const row=make("button","effect"),ruler=make("span","ruler"),bar=make("span","shift");
+      const size=50*Math.abs(value)/extent;
+      const num=make("strong","",percent(value));
+      num.style.color=value<0?"var(--teal)":"#9a550c";
+      bar.style.background=value<0?"var(--teal)":"var(--orange)";
+      bar.style.left=(value<0?50-size:50)+"%";bar.style.width=size+"%";
+      ruler.append(bar);
+      row.setAttribute("aria-pressed",false);
+      row.setAttribute("aria-label",title+" "+label+" "+percent(value));
+      row.append(make("span","",label),ruler,num);
+      row.onclick=()=>{
+        for(const button of buttons)button.setAttribute("aria-pressed",button===row);
+        text("detail",title+" · "+label+"　配对耗时变化 "+percent(value)+"，95% 重采样区间为 "+item.interval_pct.map(percent).join(" 至 ")+"。");
+      };
+      buttons.push(row);plot.append(row);
+    }));
+    plots.append(plot);
+  }
+  buttons[0].onclick();
+  text("control","点击任一行可查看区间。两份内容相同的权重和两个输入在每轮内取平均。将完全相同的基线重复计时，两遍的配对变化分别为 "+runs.map(r=>percent(r.echo.delta_pct)).join("、")+"。加载句柄不同，设备端的指令地址未测量。");
+}
+function load(name){
+  model=data[name];
+  for(const button of el("models").children)button.setAttribute("aria-pressed",button.value===name);
+  const policies=Object.keys(model.plans);
+  opt("base",policies); opt("other",policies);
+  const base=policies[0];
+  el("base").value=base;el("other").value=policies.at(-1);
+  opt("kernel",Object.keys(model.kernels).sort((a,b)=>model.kernels[b][base].peak-model.kernels[a][base].peak));
+  drawInstances(model.instances);
+  refresh();
+}
+function refresh(){
+  chosen=null;
+  const baseline=el("base").value,policy=el("other").value, kernel=el("kernel").value;
+  const a=model.plans[baseline], b=model.plans[policy], ops=model.kernels[kernel];
+  const delta=(b.max_span/a.max_span-1)*100;
+  text("pa",fmt(a.max_span));text("pb",fmt(b.max_span));
+  const title=x=>x.peak_label||x.peak_op+"("+x.args.join(", ")+")";
+  text("oa",title(a));text("ob",title(b));
+  text("gain",(delta>0?"+":"")+delta.toFixed(1)+"%");
+  el("gain").className=delta>0?"increase":delta===0?"same":"";
+  text("count",b.with_ub+" 个使用 UB 的核，共 "+b.kernels+" 个");
+  const times=model.timings, validation=model.validation;
+  text("measured",times?"每轮 "+model.cases+" 个固定输入，"+model.repeats+" 轮的整组耗时中位数为 "+
+    times[baseline].median_ms.toFixed(1)+" → "+times[policy].median_ms.toFixed(1)+" 毫秒。计时包含调度和同步，排除编译和数据准备。":model.note||"");
+  const pair=model.pairs?.[baseline][policy];
+  text("uncertainty",pair?"逐轮配对的耗时变化中位数为 "+percent(pair.delta_pct)+"，95% 重采样区间为 "+
+    pair.interval_pct.map(percent).join(" 至 ")+"。":"");
+  const second=model.replication?.[baseline];
+  text("replication",second?"换一个随机顺序复测 "+model.repeats+" 轮，整组耗时为 "+
+    second[baseline].median_ms.toFixed(1)+" → "+second[policy].median_ms.toFixed(1)+" 毫秒，配对变化为 "+
+    percent(second[policy].delta_pct)+"，95% 区间为 "+second[policy].interval_pct.map(percent).join(" 至 ")+"。":"");
+  el("checked").hidden=!validation;
+  if(validation){
+    const frac=n=>fmt(n)+" / "+fmt(validation.cases)+"（"+(100*n/validation.cases).toFixed(2)+"%）";
+    text("task","输出核对 · "+validation.task);
+    text("paired","验证集使用 "+validation.policies.join("、")+"。在全部 "+fmt(validation.cases)+" 个输入上，这几组策略的输出分数逐位一致。");
+    text("agreement",frac(validation.agreement));text("correct-cpu",frac(validation.cpu));text("correct-npu",frac(validation.npu));
+  }
+  const A=ops[baseline],B=ops[policy],max=Math.max(A.peak,B.peak);
+  function describeTile(x){
+    const [width,channels]=x.tile;
+    if(typeof width==="string")return width;
+    if(kernel.startsWith("batch_norm("))return width+" 行"+(channels?" × "+channels+" 通道":"");
+    if(kernel.startsWith("patches("))return width?width+" 个位置":"完整图块";
+    if(kernel.startsWith("global_mean("))return (width||512)+" 通道";
+    return width+" 列";
+  }
+  text("selection",kernel+(A.copies>1?"　"+A.copies+" 份相同源码":"")+((A.tile.length||B.tile.length)?"　分块 "+describeTile(A)+" → "+describeTile(B):""));
+  const desc=(id,p,x)=>text(id,p+"　跨度 "+fmt(x.peak)+"　申请 "+fmt(x.requested)+" 字节");
+  desc("akey",baseline,A);desc("bkey",policy,B);
+  el("ticks").replaceChildren(...(max?[0,1,2,3,4].map(i=>make("span","",fmt(i*max/4))):[]));
+  const names=[...new Set([...Object.keys(A.buffers),...Object.keys(B.buffers)])];
+  names.sort((a,b)=>(A.buffers[a]?.[0]??Infinity)-(A.buffers[b]?.[0]??Infinity));
+  const list=el("rows");
+  list.replaceChildren();
+  function mark(name){
+    chosen=chosen===name?null:name;
+    const tile=B.buffers[chosen],same=[];
+    for(const item of list.children){
+      const key=item.value,row=B.buffers[key];
+      const overlaps=Boolean(tile&&row&&key!==chosen&&end(row)>tile[0]&&end(tile)>row[0]);
+      item.classList.toggle("overlap",overlaps);
+      item.setAttribute("aria-pressed",chosen===key);
+      if(overlaps)same.push(key);
+    }
+    const neutral=max?"图中显示 "+names.length+" 个缓冲区。"+(B.live===null?"":"对照布局的同时存活下界为 "+fmt(B.live)+" 字节。"):"该核没有 UB 缓冲区。可比较上方两种策略申请的字节数。";
+    text("info",chosen?chosen+(same.length?" 在对照布局中与 "+same.join("、")+" 的地址区间有重叠。":" 在对照布局中没有和其他缓冲区共用地址。"):neutral);
+  }
+  for(const name of names){
+    const item=make("button","entry grid");item.value=name;
+    const track=make("span","track"),values=make("span","nums");
+    for(const [layout,cls] of [[A,"a"],[B,"b"]]){
+      const buf=layout.buffers[name];values.append(make("span","",range(buf)));
+      if(!buf)continue;
+      const bar=make("span","bar "+cls);
+      bar.style.left=100*buf[0]/max+"%";bar.style.width=100*buf[1]/max+"%";
+      bar.title=name+"　"+fmt(buf[1])+" 字节";track.append(bar);
+    }
+    item.append(make("span","barname",name),track,values);
+    item.onclick=()=>mark(name);list.append(item);
+  }
+  mark(null);
+}
+for(const name of Object.keys(data)){
+  const label={bert:"BERT-Tiny",resnet:"ResNet-18","resnet-wide":"ResNet-18 扩展",qwen25:"Qwen2.5",qwen35:"Qwen3.5"};
+  const button=make("button","",label[name]);
+  button.value=name;button.onclick=()=>load(name);el("models").append(button);
+}
+for(const id of ["base","other","kernel"])el(id).onchange=refresh;
+load(Object.keys(data)[0]);
+</script>
+</html>
