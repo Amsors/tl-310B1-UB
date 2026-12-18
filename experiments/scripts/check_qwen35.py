@@ -175,16 +175,18 @@ def main():
     parser.add_argument("--mode", choices=("real", "boundaries", "legacy"), default="real")
     parser.add_argument("--ub-chunks", type=int, default=1, help="Cache and vocabulary UB tiles")
     parser.add_argument("--delta-rows", type=int, choices=(8, 16, 32, 64), default=16)
+    parser.add_argument("--tile-ub-bytes", type=int, help="Select DeltaNet, cache and vocabulary tiles")
     args = parser.parse_args()
     if args.ub_chunks < 1:
         parser.error("--ub-chunks must be positive")
     records = Records(args.output)
-    records.add("metadata", mode=args.mode, capacity=512, eos=sorted(EOS),
+    records.add("metadata", mode=args.mode, capacity=512, eos=sorted(EOS), tile_ub_bytes=args.tile_ub_bytes,
                 ub_chunks=args.ub_chunks, delta_rows=args.delta_rows,
                 ub_strategy=os.getenv("TL_ASCEND_UB_STRATEGY", ""), **board())
     model, tokenizer, load_s = load_cpu(args.weights)
     start = perf_counter()
-    device = DeviceDecoder(model, 512, ub_chunks=args.ub_chunks, delta_rows=args.delta_rows)
+    device = DeviceDecoder(model, 512, ub_chunks=args.ub_chunks, delta_rows=args.delta_rows,
+                           tile_ub_bytes=args.tile_ub_bytes)
     records.add("setup", model_load_s=load_s, prepare_s=perf_counter() - start)
     if args.mode == "real":
         for name, text, budget in CASES:
@@ -204,6 +206,10 @@ def main():
         for length in (20, 32, 128, 256):
             run_case(device, model, tokenizer, records, f"synthetic-{length}",
                      torch.tensor([input_ids(length)]), None, 8, False)
+    if device.tiling is not None:
+        for (factory, _), plan in device.tiling.plans.items():
+            records.add("tile", factory=factory.__name__, args=plan.args, peak=plan.peak,
+                        live=plan.live, rejected=plan.rejected, source_sha256=plan.source_sha256)
     records.add("board", **board())
 
 

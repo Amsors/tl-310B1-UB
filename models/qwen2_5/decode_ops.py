@@ -125,6 +125,8 @@ def residual_rmsnorm(width: int, eps: float, add_residual: bool, rows: int | Non
 @tilelang.jit(out_idx=[-1])
 def vocab_max_tiles(vocab: int):
     tile = 128
+    if vocab < tile or vocab % tile:
+        raise ValueError("The first vocabulary reduction requires a positive multiple of 128")
     tiles = vocab // tile
 
     @T.prim_func
@@ -153,11 +155,21 @@ def vocab_max_tiles(vocab: int):
 
 
 @tilelang.jit(out_idx=[-1])
-def vocab_select(vocab: int, chunks: int = 1):
+def vocab_select(vocab: int, chunks: int = 1, rows_per_chunk: int | None = None):
+    """Keep equal chunks for existing callers, or handle a final short batch of records."""
+    if vocab < 128 or vocab % 128:
+        raise ValueError("The first vocabulary reduction requires a positive multiple of 128")
     tiles = vocab // 128
-    if chunks < 1 or tiles % chunks:
-        raise ValueError("Vocabulary chunks must evenly divide the tile records")
-    rows = tiles // chunks
+    if rows_per_chunk is None:
+        if chunks < 1 or tiles % chunks:
+            raise ValueError("Vocabulary chunks must evenly divide the tile records")
+        rows = tiles // chunks
+    else:
+        if chunks != 1 or not 1 <= rows_per_chunk <= tiles:
+            raise ValueError("rows_per_chunk requires chunks=1 and 1 to vocab/128 records")
+        rows = rows_per_chunk
+    full, tail = divmod(tiles, rows)
+    last = full * rows
 
     @T.prim_func
     def main(
@@ -170,7 +182,7 @@ def vocab_select(vocab: int, chunks: int = 1):
             value = T.alloc_var("float32", init=-65536.0)
             index = T.alloc_var("int32", init=0)
             with T.Scope("V"):
-                for part in T.serial(chunks):
+                for part in T.serial(full):
                     T.copy(best[part * rows, 0], records)
                     T.barrier_all()
                     for tile in T.serial(rows):
@@ -178,8 +190,17 @@ def vocab_select(vocab: int, chunks: int = 1):
                         if part * rows + tile == 0 or records[tile, 0] > value:
                             value = records[tile, 0]
                             index = T.cast(records[tile, 1], "int32")
-                    if chunks > 1:
+                    if full > 1 or tail > 0:
                         T.barrier_all()
+                if tail > 0:
+                    # A record is exactly 32 bytes. Bound both DMA regions
+                    # and the scalar loop to avoid reading past the last one.
+                    T.copy(best[last:tiles, :], records[:tail, :])
+                    T.barrier_all()
+                    for i in T.serial(tail):
+                        if records[i, 0] > value:
+                            value = records[i, 0]
+                            index = T.cast(records[i, 1], "int32")
                 result[0] = index
                 T.barrier_all()
                 T.copy(result, token_id)

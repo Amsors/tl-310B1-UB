@@ -389,6 +389,8 @@ def main() -> None:
                         help="Keep SwiGLU between the MLP projections on NPU")
     parser.add_argument("--npu-argmax", action="store_true",
                         help="Select the greedy token on NPU")
+    parser.add_argument("--vocab-ub-bytes", type=int,
+                        help="Select the final argmax tile within this UB budget (implies --npu-argmax)")
     parser.add_argument("--npu-residual", action="store_true",
                         help="Keep decode residuals and full RMSNorm on NPU; implies NPU attention and SwiGLU")
     parser.add_argument("--npu-embedding", action="store_true",
@@ -399,7 +401,12 @@ def main() -> None:
     if args.max_new_tokens < 1:
         parser.error("--max-new-tokens must be positive")
     args.npu_residual |= args.npu_embedding
-    args.npu_argmax |= args.npu_embedding
+    args.npu_argmax |= args.npu_embedding or args.vocab_ub_bytes is not None
+    if args.vocab_ub_bytes is not None:
+        from tilelang.engine.ascend_ub import M300_UB_BYTES
+
+        if not 64 <= args.vocab_ub_bytes <= M300_UB_BYTES or args.vocab_ub_bytes % 32:
+            parser.error(f"--vocab-ub-bytes requires a multiple of 32 in [64, {M300_UB_BYTES}]")
     args.npu_attention |= args.npu_residual or args.npu_prefill_attention
     args.npu_swiglu |= args.npu_residual or args.npu_prefill_attention
     args.npu_prefill |= args.npu_prefill_attention
@@ -479,7 +486,16 @@ def main() -> None:
     device_argmax = None
     if args.npu_argmax:
         vocab = model.config.vocab_size
-        device_argmax = vocab_max_tiles(vocab), vocab_select(vocab)
+        if args.vocab_ub_bytes is None:
+            selector = vocab_select(vocab)
+        else:
+            from qwen_common.ub_tiling import plan_vocabulary
+
+            plan = plan_vocabulary(vocab_select, vocab, args.vocab_ub_bytes)
+            selector = plan.compile()
+            print(f"Vocabulary UB plan: {plan.args[-1]} records per tile, "
+                  f"{plan.peak}/{plan.budget} bytes, {len(plan.rejected)} rejected")
+        device_argmax = vocab_max_tiles(vocab), selector
     torch.npu.synchronize()
     print(f"Prepared {sum(isinstance(m, CubeLinear) for m in model.modules())} "
           f"TileLang projections in {time.perf_counter() - start:.2f} s", flush=True)

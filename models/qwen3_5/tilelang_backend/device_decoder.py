@@ -41,7 +41,7 @@ class DeviceCache:
 
 
 class DeltaLayer:
-    def __init__(self, layer, rows: int = 16):
+    def __init__(self, layer, rows: int = 16, tiling=None):
         self.heads, self.width = layer.num_k_heads, layer.head_k_dim
         if (
             self.heads != layer.num_v_heads
@@ -64,7 +64,13 @@ class DeltaLayer:
         self.output = CubeLinear(layer.out_proj.weight)
         self.packed_size = self.packed.weight_npu.size(0)
         self.input_kernel = delta_input(self.heads, self.width, self.packed_size)
-        self.set_rows(rows)
+        self.tiling = tiling
+        if tiling is None:
+            self.set_rows(rows)
+        else:
+            self.recurrence, self.rows = tiling.choose(
+                delta_recurrence, (self.heads, self.width), (64, 32, 16, 8),
+            )
         self.output_kernel = delta_output(
             self.heads, self.width, self.packed_size, layer.layer_norm_epsilon,
         )
@@ -79,6 +85,7 @@ class DeltaLayer:
         """Select matching single-step and prefill tiling between requests."""
         self.recurrence = delta_recurrence(self.heads, self.width, rows)
         self.rows = rows
+        self.tiling = None
 
     def mix(self, packed, history, state, out, stream: int):
         mixed, gates = self.input_kernel(
@@ -103,7 +110,12 @@ class DeltaLayer:
                     packed[begin + step], history, self.conv_weight, self.gate_params,
                     mixed[step], gates[step], stream=stream,
                 )
-            recurrence = delta_recurrence_block(self.heads, self.width, steps, True, self.rows)
+            if self.tiling is None:
+                recurrence = delta_recurrence_block(self.heads, self.width, steps, True, self.rows)
+            else:
+                recurrence, _ = self.tiling.choose(
+                    delta_recurrence_block, (self.heads, self.width, steps, True), (64, 32, 16, 8),
+                )
             core = recurrence(mixed[:steps], gates[:steps], state, stream=stream)
             for step in range(steps):
                 self.output_kernel(
@@ -141,7 +153,10 @@ class DeviceDecoder:
     """Keep activations and caches on NPU through token selection."""
 
     @torch.inference_mode()
-    def __init__(self, model, capacity: int, *, ub_chunks: int = 1, delta_rows: int = 16):
+    def __init__(
+        self, model, capacity: int, *, ub_chunks: int = 1, delta_rows: int = 16,
+        tile_ub_bytes: int | None = None,
+    ):
         text = model.model.language_model
         config = model.config.text_config
         width, eps = config.hidden_size, config.rms_norm_eps
@@ -154,6 +169,17 @@ class DeviceDecoder:
             raise ValueError("UB chunks must evenly divide the state rows and vocabulary records")
         if delta_rows not in (8, 16, 32, 64):
             raise ValueError("DeltaNet rows must be 8, 16, 32 or 64")
+        self.tiling = None
+        if tile_ub_bytes is not None:
+            if (ub_chunks, delta_rows) != (1, 16):
+                raise ValueError("Choose automatic UB tiling or manual chunks and rows")
+            from ub_plan import DecoderTiling
+            from qwen_common.ub_tiling import record_rows
+
+            self.tiling = DecoderTiling(tile_ub_bytes)
+            self.select_token, _ = self.tiling.choose(
+                vocab_select, (config.vocab_size, 1), record_rows(config.vocab_size),
+            )
 
         self.head = CubeLinear(model.lm_head.weight)
         self.table = (
@@ -172,7 +198,8 @@ class DeviceDecoder:
             for rows in (None, 1)
         )
         self.select_tiles = vocab_max_tiles(config.vocab_size)
-        self.select_token = vocab_select(config.vocab_size, ub_chunks)
+        if self.tiling is None:
+            self.select_token = vocab_select(config.vocab_size, ub_chunks)
 
         # Text has the same position on all three mRoPE axes. Build the constant
         # lookup table once for the configured context capacity.
@@ -192,7 +219,7 @@ class DeviceDecoder:
                 cache_index = full_layers
                 full_layers += 1
             else:
-                mixer = DeltaLayer(layer.linear_attn, delta_rows)
+                mixer = DeltaLayer(layer.linear_attn, delta_rows, self.tiling)
                 cache_index = delta_layers
                 delta_layers += 1
 
@@ -210,9 +237,13 @@ class DeviceDecoder:
                 gate_up, down, (next_norm.weight + 1.0).npu(),
             ))
         self.kv_shape = (full_layers, capacity, config.num_key_value_heads, config.head_dim)
-        self.zero_delta = zero_delta_cache(
-            delta_layers, config.linear_num_key_heads, config.linear_key_head_dim, ub_chunks,
-        )
+        state_width = config.linear_key_head_dim
+        shape = (delta_layers, config.linear_num_key_heads, state_width)
+        if self.tiling is None:
+            self.zero_delta = zero_delta_cache(*shape, ub_chunks)
+        else:
+            chunks = (c for c in range(1, state_width + 1) if state_width % c == 0)
+            self.zero_delta, _ = self.tiling.choose(zero_delta_cache, shape, chunks)
         torch.npu.synchronize()
 
     def new_cache(self) -> DeviceCache:

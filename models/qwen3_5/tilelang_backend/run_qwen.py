@@ -127,6 +127,10 @@ def main() -> None:
     parser.add_argument("--check", action="store_true", help="Compare against CPU FP32 decoding")
     parser.add_argument("--hybrid", action="store_true", help="Use CPU layers with TileLang GEMV")
     parser.add_argument(
+        "--tile-ub-bytes", type=int,
+        help="Use planner-guided UB tiles for vocabulary selection, DeltaNet and cache reset",
+    )
+    parser.add_argument(
         "--ub-chunks", type=int, default=1,
         help="Split cache initialization and token selection into this many equal UB tiles",
     )
@@ -145,6 +149,13 @@ def main() -> None:
         parser.error("--delta-block-steps and --delta-rows require the NPU-resident decoder")
     if args.ub_chunks < 1 or (args.hybrid and args.ub_chunks != 1):
         parser.error("--ub-chunks must be positive and requires the NPU-resident decoder")
+    if args.tile_ub_bytes is not None:
+        from tilelang.engine.ascend_ub import M300_UB_BYTES
+
+        if args.hybrid or args.ub_chunks != 1 or args.delta_rows != 16:
+            parser.error("--tile-ub-bytes requires the NPU decoder and default manual settings")
+        if not 0 < args.tile_ub_bytes <= M300_UB_BYTES or args.tile_ub_bytes % 32:
+            parser.error(f"--tile-ub-bytes requires a positive multiple of 32 up to {M300_UB_BYTES}")
 
     start = time.perf_counter()
     model, tokenizer = load_model(args.model)
@@ -180,7 +191,7 @@ def main() -> None:
         start = time.perf_counter()
         device = DeviceDecoder(
             model, input_ids.size(1) + args.max_new_tokens - 1, ub_chunks=args.ub_chunks,
-            delta_rows=args.delta_rows,
+            delta_rows=args.delta_rows, tile_ub_bytes=args.tile_ub_bytes,
         )
         prep_time = time.perf_counter() - start
         print(f"Prepared TileLang device decoder in {prep_time:.2f} s")
@@ -193,6 +204,9 @@ def main() -> None:
         token_ids, actual_logits, times = device.generate(
             token, device_cache, args.max_new_tokens, eos, args.check,
         )
+        if device.tiling is not None:
+            for line in device.tiling.report():
+                print(line)
     elapsed = sum(times)
     before_decode = tokenize_time + prefill_time + prep_time
     print(f"TileLang token IDs = {token_ids}")
