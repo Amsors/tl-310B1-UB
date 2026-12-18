@@ -34,18 +34,21 @@ def _example() -> tuple:
 
 
 def _module(
-    bufs, seq, *, platform="M300", model="ascendc", fixed=None, padded=None
+    bufs, seq, *, platform="M300", model="ascendc", fixed=None, padded=None, gm=None, layout=None
 ) -> tvm.IRModule:
     body = seq[0] if len(seq) == 1 else tir.SeqStmt(seq)
     for buf in reversed(bufs):
         body = tir.Allocate(buf.data, buf.dtype, buf.shape, tir.const(True, "bool"), body)
-    func = tir.PrimFunc([], body).with_attr("npu_platform", platform)
+    buffers = {} if gm is None else {tir.Var("handle", "handle"): gm}
+    func = tir.PrimFunc(list(buffers), body, buffer_map=buffers).with_attr("npu_platform", platform)
     func = func.with_attr("target", tvm.target.Target("llvm -model=" + model))
     for key in SHAPES:
         shapes = {}
         for buf in bufs:
             n = int(buf.shape[0])
             shape = [1, n, 1, n] if key == "logic_buffer_shapes" else [n]
+            if key == "logic_buffer_shapes" and layout is not None:
+                shape = layout.get(buf.data, shape)
             if padded is buf and key == "logic_buffer_shapes":
                 shape[-1] -= 1
             shapes[buf.data] = shape
@@ -55,13 +58,16 @@ def _module(
     return tvm.IRModule({"main": func})
 
 
-def _plan(mod, *, split=True, sync=True, strategy="compact", limit=0, loop=False) -> tir.PrimFunc:
+def _plan(
+    mod, *, split=True, sync=True, strategy="compact", limit=0, loop=False, dma=False
+) -> tir.PrimFunc:
     config = {
         SPLIT: split,
         "tl.ascend_auto_sync": sync,
         "tl.ascend_ub_strategy": strategy,
         "tl.ascend_ub_budget": limit,
         "tl.ascend_ub_loop_reuse": loop,
+        "tl.ascend_ub_split_dma": dma,
     }
     with tvm.transform.PassContext(config=config):
         return tilelang.transform.AscendMemoryPlanning()(mod)["main"]
@@ -261,6 +267,29 @@ def test_nonuniform_or_loop_carried_definition(case: str) -> None:
     tvm.ir.assert_structural_equal(result, _plan(mod, loop=True, split=False))
 
 
+def _sync_calls(planned) -> list:
+    with tvm.transform.PassContext(config={"tl.ascend_auto_sync": True}):
+        synced = tilelang.transform.AscendSyncInsert(planned.attrs["target"], "M300")(
+            tvm.IRModule({"main": planned})
+        )["main"]
+    body = synced.body
+    while isinstance(body, tir.Allocate):
+        body = body.body
+    assert isinstance(body, tir.For)
+    return [s.value for s in body.body if isinstance(s, tir.Evaluate)]
+
+
+def _check_event(crossing: list, direction: str) -> None:
+    events = [
+        (c.op.name, int(c.args[1]))
+        for c in crossing
+        if c.op.name in ("tl.ascend_auto_set_flag", "tl.ascend_auto_wait_flag")
+        and c.args[0].value == direction
+    ]
+    assert [kind for kind, _ in events] == ["tl.ascend_auto_set_flag", "tl.ascend_auto_wait_flag"]
+    assert events[0][1] == events[1][1]
+
+
 def test_synchronization_protects_dma_source_across_aliasing_back_edge() -> None:
     bufs, seq = _example()
     out = bufs[-1]
@@ -282,23 +311,150 @@ def test_synchronization_protects_dma_source_across_aliasing_back_edge() -> None
     assert ORIGINS in planned.attrs
     addr = planned.attrs["address_map"]
     assert int(addr[out.data]) == int(addr[bufs[3].data])
-    with tvm.transform.PassContext(config={"tl.ascend_auto_sync": True}):
-        synced = tilelang.transform.AscendSyncInsert(planned.attrs["target"], "M300")(
-            tvm.IRModule({"main": planned})
-        )["main"]
-    body = synced.body
-    while isinstance(body, tir.Allocate):
-        body = body.body
-    assert isinstance(body, tir.For)
-    calls = [s.value for s in body.body if isinstance(s, tir.Evaluate)]
+    calls = _sync_calls(planned)
     end = next(i for i, c in enumerate(calls) if tvm.ir.structural_equal(c, dma.value))
     overwrite = next(i for i, c in enumerate(calls) if tvm.ir.structural_equal(c, seq[1].value))
     crossing = (calls * 2)[end + 1 : len(calls) + overwrite]
-    events = [
-        (c.op.name, int(c.args[1]))
-        for c in crossing
-        if c.op.name in ("tl.ascend_auto_set_flag", "tl.ascend_auto_wait_flag")
-        and c.args[0].value == "MTE3_V"
+    _check_event(crossing, "MTE3_V")
+
+
+def _loads(hazard="") -> tvm.IRModule:
+    gm = tir.decl_buffer((512,), "float16", name="input")
+    half = tir.decl_buffer((64,), "float16", name="tile", scope="shared.ub")
+    a, u, v, w, x, y = bufs = [_tile(c) for c in "auvwxy"]
+    m, n = (8, 8) if hazard == "short_row" else (4, 16)
+    layout = [m, n, m, n]
+
+    def load(which):
+        # Both accesses appear full to the old address planner. The second
+        # copy has an independent GM offset and (in negative cases) a tail.
+        issue = hazard if which else ""
+        args = [
+            f"tl::ascend::copy_gm_to_ub<half, {n}, {m}>",
+            gm.access_ptr("r", offset=which * 128, extent=64),
+            half.access_ptr("w"),
+            32,
+            m,
+            n,
+            tir.const(0, "float16"),
+            m,
+            n,
+        ]
+        if issue == "tail_m":
+            args[4] = m - 1
+        elif issue == "tail_n":
+            args[5] = n - 1
+        elif issue == "pitch":
+            args[0] = "tl::ascend::copy_gm_to_ub<half, 32, 4>"
+        elif issue == "dynamic":
+            args[4] = tir.Var("rows", "int32")
+        elif issue == "stride":
+            args[3] = n - 1
+        elif issue == "offset":
+            args[2] = half.access_ptr("w", offset=16, extent=64)
+        elif issue == "rw":
+            args[2] = half.access_ptr("rw")
+        elif issue == "partial_src":
+            args[1] = gm.access_ptr("r", extent=32)
+        elif issue == "src_mask":
+            args[1] = gm.access_ptr("rw", extent=64)
+        elif issue == "index_reads_ub":
+            args[1] = gm.access_ptr("r", extent=64, offset=tir.Cast("int32", half[0]))
+        elif issue == "shape":
+            layout[:] = [2, 32, 2, 32]
+        elif issue == "padded":
+            layout[-1] -= 1
+        elif issue == "rank1":
+            args[0] = "tl::ascend::copy_gm_to_ub<half, 64>"
+            args[4:] = [1, 64, args[6], 64]
+        return tir.Evaluate(tir.call_extern("handle", *args))
+
+    def cast(dst, count=64, mode="CAST_NONE"):
+        return _op("cast", dst.access_ptr("w"), half.access_ptr("r"), tir.StringImm(mode), count)
+
+    seq = [
+        load(0),
+        cast(a),
+        _mul(u, a, a),
+        _mul(v, a, u),
+        _mul(w, u, v),
+        load(1),
+        cast(x),
+        _mul(y, w, x),
     ]
-    assert [kind for kind, _ in events] == ["tl.ascend_auto_set_flag", "tl.ascend_auto_wait_flag"]
-    assert events[0][1] == events[1][1]
+    if hazard == "partial_cast":
+        seq[-2] = cast(x, 32)
+    elif hazard == "mode":
+        seq[-2] = cast(x, mode="CAST_RINT")
+    elif hazard == "first_read":
+        bufs.append(_tile("incoming"))
+        seq.insert(0, cast(bufs[-1]))
+    elif hazard == "overwrite":
+        seq.insert(
+            1, _op("cast", half.access_ptr("w"), x.access_ptr("r"), tir.StringImm("CAST_RINT"), 64)
+        )
+    return _module(
+        [half, *bufs],
+        [_serial(seq)],
+        gm=None if hazard == "unknown_gm" else gm,
+        layout={half.data: layout},
+    )
+
+
+def test_dma_split_reuses_fp16_tile_and_preserves_body() -> None:
+    mod = _loads()
+    base = _plan(mod, loop=True)
+    assert int(base.attrs["tl.ascend_ub_bytes"]) == 896
+    after = _plan(mod, loop=True, dma=True)
+    assert int(after.attrs["tl.ascend_ub_bytes"]) == 768
+    assert dict(after.attrs[ORIGINS]) == {"tile_ubv1": "tile"}
+    _check_undo(mod["main"], after)
+    for opts in (dict(split=False, loop=True), dict(loop=False), dict(loop=True, sync=False)):
+        tvm.ir.assert_structural_equal(_plan(mod, dma=True, **opts), _plan(mod, **opts))
+
+
+@pytest.mark.parametrize(
+    "hazard",
+    [
+        "tail_m",
+        "tail_n",
+        "pitch",
+        "dynamic",
+        "stride",
+        "offset",
+        "rw",
+        "partial_src",
+        "src_mask",
+        "index_reads_ub",
+        "shape",
+        "padded",
+        "rank1",
+        "short_row",
+        "partial_cast",
+        "mode",
+        "first_read",
+        "overwrite",
+        "unknown_gm",
+    ],
+)
+def test_dma_split_falls_back_on_unproved_access(hazard: str) -> None:
+    mod = _loads(hazard)
+    tvm.ir.assert_structural_equal(_plan(mod, loop=True, dma=True), _plan(mod, loop=True))
+
+
+def test_dma_split_orders_address_reuse_in_both_directions() -> None:
+    planned = _plan(_loads(), loop=True, dma=True)
+    addresses = {v.name: int(a) for v, a in planned.attrs["address_map"].items()}
+    assert addresses["v"] == addresses["tile_ubv1"]
+    assert addresses["x"] == addresses["tile"]
+    calls = _sync_calls(planned)
+    first, second = [i for i, call in enumerate(calls) if call.op.name == "tir.call_extern"]
+    a, x = [i for i, call in enumerate(calls) if call.op.name == "tl.ascend_cast"]
+    _, _, w, y = [i for i, call in enumerate(calls) if call.op.name == "tl.ascend_mul"]
+    assert first < a < w < second < x < y
+    for load, cast in ((first, a), (second, x)):
+        _check_event(calls[load + 1 : cast], "MTE2_V")
+    # w = u * v consumes the last bytes overwritten by the second DMA.
+    # y = w * x reads the address overwritten at the start of the next trip.
+    _check_event(calls[w + 1 : second], "V_MTE2")
+    _check_event(calls[y + 1 :] + calls[:first], "V_MTE2")

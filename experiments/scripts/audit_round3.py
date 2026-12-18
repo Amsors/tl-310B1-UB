@@ -38,13 +38,30 @@ def check_status(row: dict) -> None:
 def audit_scan(path: Path, replay: bool = True) -> dict:
     rows = read(path)
     assert rows[0]["budget"] == BUDGET and rows[-1]["cases"] == len(rows) - 2 == 373
+    assert rows[0].get("dma", False) is (not replay)
     prior = {tuple(r["args"]): r for r in read(EXPERIMENTS / "research/quant.jsonl")[1:-1]}
+    plain = [] if replay else read(DATA / "scan.jsonl")
     groups = defaultdict(dict)
-    for row in rows[1:-1]:
+    for index, row in enumerate(rows[1:-1], 1):
         group, args = row["group"], tuple(row["args"])
         key = row["family"], args
         assert row["kind"] == "layout" and key not in groups[group]
         a, b = row["original"], row["split"]
+        if plain:
+            previous = plain[index]
+            for field in ("group", "family", "args", "original"):
+                assert row[field] == previous[field], (index, field)
+            prev = previous["split"]
+            if b != prev:
+                assert row["family"] == "quant_norm"
+                assert b.get("peak", b.get("attempted")) < prev.get("peak", prev.get("attempted"))
+                if b["status"] == "fits":
+                    assert sorted(b["origins"].values()) == [
+                        "in0_ub",
+                        "in1_ub",
+                        "tmp_fp32",
+                        "tmp_fp32",
+                    ]
         for side in (a, b):
             check_status(side)
         if a["status"] == "fits":
@@ -93,8 +110,39 @@ def audit_scan(path: Path, replay: bool = True) -> dict:
     return result
 
 
-def audit_device(path: Path, quant: bool) -> dict:
+def check_dma(shape: tuple, variants: dict) -> None:
+    m, n, width = shape
+    required = {"original", "split", "dma", "dma_off"}
+    assert required <= variants.keys(), (shape, required - variants.keys())
+    if variants["split"]["status"] == "capacity":
+        required.add("manual" if n == width else "serial")
+    assert set(variants) == required, (shape, required ^ variants.keys())
+    original, plain, dma, off = (variants[v] for v in ("original", "split", "dma", "dma_off"))
+    assert dma["peak"] < plain.get("peak", plain.get("attempted"))
+    assert sorted(dma["origins"].values()) == ["in0_ub", "in1_ub", "tmp_fp32", "tmp_fp32"]
+    assert dma["compiler_flags"] == ["-O2"]
+    assert off["compiler_flags"] == ["-O2", "--cce-auto-sync=off"]
+    for k in ("source_sha256", "buffers", "peak", "live", "origins", "events", "barriers"):
+        assert dma[k] == off[k], (shape, k)
+    assert dma["binary_sha256"] != off["binary_sha256"]
+    if plain["status"] == "capacity":
+        assert original["status"] == "capacity"
+        if n == width:
+            assert dma["peak"] == variants["manual"]["peak"]
+        else:
+            assert "in1_ub" not in variants["serial"]["buffers"]
+            assert dma["peak"] < variants["serial"]["peak"]
+    else:
+        assert plain["origins"] and plain["peak"] < original.get("peak", BUDGET + 1)
+    if m == 16 and n > width == 1024:
+        assert (original["live"], plain["live"], dma["peak"]) == (219808, 207520, 187040)
+    for key in ("in0_ub", "in1_ub"):
+        assert dma["buffers"][key][1] == m * width  # half the rows, two bytes per element
+
+
+def audit_device(path: Path, suite: str) -> dict:
     rows = read(path)
+    assert rows[0].get("suite", "qwen") == suite  # First Qwen archive predates the suite flag.
     assert rows[0]["budget"] == BUDGET and rows[0]["seeds"] == 101
     kernels, checks = defaultdict(dict), {}
     for r in rows[1:-1]:
@@ -113,27 +161,45 @@ def audit_device(path: Path, quant: bool) -> dict:
             assert r["seeds"] == 101 and r["bitwise"] is True
             assert re.fullmatch("[a-f0-9]{64}", r["sha256"])
             checks[shape] = r
-    assert kernels.keys() == checks.keys() and len(checks) == (12 if quant else 1)
+    assert (
+        kernels.keys() == checks.keys()
+        and len(checks) == {"qwen": 1, "quant": 12, "dma": 15}[suite]
+    )
+    if suite == "dma":
+        expected = {
+            (m, n, n)
+            for m, n in ((16, 1024), (16, 1088), (32, 512), (32, 576), (64, 256), (64, 288))
+        }
+        expected.update((16, t * 1024, 1024) for t in range(2, 6))
+        expected.update(
+            {(32, 1024, 512), (64, 512, 256), (16, 1792, 896), (16, 1920, 960), (32, 896, 448)}
+        )
+        assert checks.keys() == expected
     for shape, variants in kernels.items():
+        assert {"original", "split"} <= variants.keys()
         a, b = variants["original"], variants["split"]
-        assert not a.get("origins") and b["origins"]
-        assert b["peak"] < a.get("peak", BUDGET + 1)
-        if not quant:
+        assert not a.get("origins")
+        if suite == "dma":
+            check_dma(shape, variants)
+        else:
+            assert b["origins"] and b["peak"] < a.get("peak", BUDGET + 1)
+        if suite == "qwen":
             assert (a["peak"], b["peak"], variants["manual"]["peak"]) == (2336, 1824, 1824)
             assert b["buffers"]["scratch"] == b["buffers"]["gate"]
             assert b["buffers"]["scratch_ubv1"] == b["buffers"]["scale"]
             assert checks[shape]["cpu_max_abs"] <= 0.002
-        else:
+        elif suite == "quant":
             if shape[1] in (1920, 2880, 4800):
                 assert a["live"] == 206368 and b["peak"] == variants["manual"]["peak"] == 194848
                 assert set(variants) == {"original", "split", "manual"}
             else:
                 assert a["status"] == "fits" and set(variants) == {"original", "split"}
+        if suite != "qwen":
             check = checks[shape]
             assert check["max_sum_error"] == 0 and check["max_int_error"] <= 1
             assert 0 <= check["max_midpoint_distance"] < 1e-4
     result = dict(shapes=len(checks), pairs=sum(c["seeds"] for c in checks.values()))
-    if quant:
+    if suite != "qwen":
         result.update(
             changed=sum(c["cpu_int8_changed"] for c in checks.values()),
             int8=sum(m * n * 101 for m, n, _ in checks),
@@ -175,8 +241,11 @@ def main() -> None:
     scan = audit_scan(DATA / "scan.jsonl")
     assert [scan[g]["fits"] for g in ("examples", "replay", "extra")] == [221, 20, 49]
     print("Scan", scan)
-    print("Qwen", audit_device(DATA / "qwen.jsonl", False))
-    print("Quant", audit_device(DATA / "quant.jsonl", True))
+    dma = audit_scan(DATA / "dma-scan.jsonl", replay=False)
+    assert [dma[g]["fits"] for g in ("examples", "replay", "extra")] == [227, 22, 53]
+    print("DMA scan", dma)
+    for suite in ("qwen", "quant", "dma"):
+        print(suite, audit_device(DATA / f"{suite}.jsonl", suite))
     if args.traces:
         audit_traces(args.traces)
         print("Validated all 2048 stress records")

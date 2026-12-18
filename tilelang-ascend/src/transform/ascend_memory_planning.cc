@@ -56,6 +56,7 @@ TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_path_steps", Integer);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_budget", Integer);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_loop_reuse", Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_live_range_split", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_split_dma", Bool);
 
 static size_t AlignUp(size_t value, size_t alignment) {
   return ((value + alignment - 1) / alignment) * alignment;
@@ -95,10 +96,11 @@ public:
         << "tl.ascend_ub_budget requires an explicit UB strategy and a positive "
            "32-byte multiple no larger than " << ASCEND_SHARED_MEM_SIZE;
     const int64_t limit = budget ? budget : ASCEND_SHARED_MEM_SIZE;
-    auto plan = [&](const PrimFunc &func) {
+    using DMATiles = AscendUBLiveRangeSplit::DMATiles;
+    auto plan = [&](const PrimFunc &func, DMATiles dma = {}) {
       return std::make_unique<AscendMemoryPlanner>(
           func, external_address_map, shapes(func), auto_ascend_memory_planning, ub_strategy,
-          auto_sync, path_steps, limit, loop_reuse);
+          auto_sync, path_steps, limit, loop_reuse, std::move(dma));
     };
     auto selected = plan(f);
     if (ctx->GetConfig<Bool>("tl.ascend_ub_live_range_split", Bool(false)).value() &&
@@ -106,14 +108,22 @@ public:
         f->GetAttr<String>("npu_platform").value_or(String("")) == "M300") {
       // Compare plans under the real limit (which also controls placement
       // retries). Keep the original IR on ties. Never catch unrelated errors.
-      PrimFunc candidate = selected->SplitCandidate(f);
-      if (!candidate.same_as(f)) {
-        auto alternative = plan(candidate);
+      const PrimFunc original = f;
+      PrimFunc plain = selected->SplitCandidate(original);
+      DMATiles dma;
+      PrimFunc transfers = original;
+      if (loop_reuse && ctx->GetConfig<Bool>("tl.ascend_ub_split_dma", Bool(false)).value())
+        transfers = selected->SplitCandidate(original, &dma);
+      auto consider = [&](PrimFunc candidate, DMATiles loads) {
+        if (candidate.same_as(original)) return;
+        auto alternative = plan(candidate, std::move(loads));
         if (alternative->UBBytes() < selected->UBBytes()) {
           selected = std::move(alternative);
           f = std::move(candidate);
         }
-      }
+      };
+      consider(std::move(plain), {});
+      consider(std::move(transfers), std::move(dma));
     }
     const auto &planner = *selected;
     ICHECK_LE(planner.UBBytes(), limit)
@@ -153,9 +163,10 @@ private:
                                  Map<Var, PrimExpr> external_address_map,
                                  Map<Var, Array<PrimExpr>> external_shape_map,
                                  bool auto_plan, String ub_strategy, bool auto_sync, int path_steps,
-                                 int ub_budget, bool loop_reuse)
+                                 int ub_budget, bool loop_reuse,
+                                 AscendUBLiveRangeSplit::DMATiles dma)
         : memory_auto_plan(auto_plan), ub_strategy_(ub_strategy), auto_sync_(auto_sync),
-          path_steps_(path_steps) {
+          path_steps_(path_steps), dma_tiles_(std::move(dma)) {
       bool m300 = func->GetAttr<String>("npu_platform").value_or(String("")) == "M300";
       allow_inplace_ = ub_strategy_ == "inplace" && m300;
       allow_loop_reuse_ = loop_reuse && auto_sync && m300 && !ub_strategy_.empty();
@@ -190,16 +201,17 @@ private:
     int64_t UBLowerBound() const { return ub_lower_bound_; }
     int PathIterations() const { return path_iterations_; }
 
-    PrimFunc SplitCandidate(const PrimFunc &func) const {
+    PrimFunc SplitCandidate(const PrimFunc &func,
+                            AscendUBLiveRangeSplit::DMATiles *dma = nullptr) const {
       auto target = func->GetAttr<Target>(tvm::attr::kTarget);
       if (!target.defined()) return func;
       auto model = target.value()->GetAttr<String>("model").value_or(String(""));
       if (model != "ascendc" && model != "auto") return func;
-      auto operand = [this](const PrimExpr &arg, int64_t n, int mask) {
-        return FullUBOperand(arg, n, mask);
+      auto operand = [this, dma](const PrimExpr &arg, int64_t n, int mask) {
+        return FullUBOperand(arg, n, mask, dma == nullptr);
       };
       auto flat = [this](const ForNode *loop) { return IsFlatLoop(loop); };
-      return AscendUBLiveRangeSplit(operand, flat).Rewrite(func);
+      return AscendUBLiveRangeSplit(operand, flat).Rewrite(func, dma);
     }
 
   private:
@@ -333,6 +345,16 @@ private:
     // can preserve part of the previous iteration. Accept dense count forms
     // whose destination does not also appear among their inputs.
     const VarNode *LoopOverwrite(const CallNode *call) const {
+      // Only the internal candidate carries these identities. Every use
+      // of such a tile was proved to be a full GM load or a Cast read.
+      if (!dma_tiles_.empty() && call->op.same_as(builtin::call_extern()) &&
+          call->args.size() == 9) {
+        const auto *ptr = call->args[2].as<CallNode>();
+        if (ptr && ptr->op.same_as(builtin::tvm_access_ptr()) && ptr->args.size() == 5) {
+          const auto *dst = ptr->args[1].as<VarNode>();
+          if (dma_tiles_.count(dst)) return dst;
+        }
+      }
       size_t dst_index = 0;
       if (call->op.same_as(ascend_clamp()) && call->args.size() == 6)
         dst_index = 1;
@@ -1538,6 +1560,7 @@ private:
     String ub_strategy_;
     bool auto_sync_;
     int path_steps_;
+    AscendUBLiveRangeSplit::DMATiles dma_tiles_;
     int path_iterations_{0};
     bool allow_inplace_{false};
     bool allow_loop_reuse_{false};

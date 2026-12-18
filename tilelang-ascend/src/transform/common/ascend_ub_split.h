@@ -9,6 +9,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "../../op/ascend.h"
@@ -24,12 +25,20 @@ class AscendUBLiveRangeSplit {
   using Operand = std::function<const VarNode *(const PrimExpr &, int64_t, int)>;
   using FlatLoop = std::function<bool(const ForNode *)>;
   using Shapes = Map<Var, Array<PrimExpr>>;
+  using DMATiles = std::unordered_set<const VarNode *>;
 
   AscendUBLiveRangeSplit(Operand full_operand, FlatLoop flat_loop)
       : full_operand_(std::move(full_operand)), flat_loop_(std::move(flat_loop)) {}
 
-  PrimFunc Rewrite(PrimFunc f) {
-    auto shapes = f->GetAttr<Shapes>("logic_buffer_shapes").value_or(Shapes{});
+  PrimFunc Rewrite(PrimFunc f, DMATiles *dma = nullptr) {
+    shapes_ = f->GetAttr<Shapes>("logic_buffer_shapes").value_or(Shapes{});
+    if (dma) {
+      for (const auto &entry : f->buffer_map) {
+        if (entry.second.scope() == "global" && entry.second->dtype == DataType::Float(16))
+          inputs_.insert(entry.second->data.get());
+      }
+      if (inputs_.empty()) return f;
+    }
     auto body = f->body;
     // No conditional lifetimes, local allocations inside control flow, or
     // pointers bound through Let. Only the constant vector-kernel prologue.
@@ -46,7 +55,9 @@ class AscendUBLiveRangeSplit {
           return f;
         const Var &var = alloc->buffer_var;
         names_.insert(var->name_hint);
-        if (alloc->dtype == DataType::Float(32) && Dense(shapes, var)) {
+        bool half = dma && alloc->dtype == DataType::Float(16);
+        if ((alloc->dtype == DataType::Float(32) || half) && Dense(shapes_, var)) {
+          if (half) half_.insert(var.get());
           order_.push_back(var);
           webs_.try_emplace(var.get());
         }
@@ -74,12 +85,16 @@ class AscendUBLiveRangeSplit {
         auto name = std::string(var->name_hint) + "_ubv" + std::to_string(i);
         while (!names_.insert(name).second) name += "_";
         Var fresh(name, var->type_annotation, var->span);
+        if (half_.count(var.get())) {
+          dma->insert(var.get());
+          dma->insert(fresh.get());
+        }
         origins.Set(fresh->name_hint, var->name_hint);
         rename.copies[var.get()].push_back(fresh);
         for (size_t pos : webs[i]) rename.uses[pos].Set(var, fresh);
       }
     }
-    if (origins.empty()) return f;
+    if (origins.empty() || (dma && dma->empty())) return f;
 
     Stmt rewritten = rename(f->body);
     ICHECK_EQ(rename.position, n_stmts_);
@@ -124,6 +139,72 @@ class AscendUBLiveRangeSplit {
     });
   }
 
+  // An access_ptr's first argument must be the inert type annotation,
+  // not an arbitrary expression with the same dtype hiding another read.
+  static const CallNode *TypedPointer(const PrimExpr &arg) {
+    const auto *ptr = arg.as<CallNode>();
+    if (!ptr || !ptr->op.same_as(builtin::tvm_access_ptr()) || ptr->args.size() != 5)
+      return nullptr;
+    const auto *tag = ptr->args[0].as<CallNode>();
+    static const Op &annotation = Op::Get("tir.type_annotation");
+    return tag && tag->op.same_as(annotation) && tag->args.empty() ? ptr : nullptr;
+  }
+
+  const VarNode *OperandBuffer(const PrimExpr &arg, int64_t count, int mask) const {
+    const auto *ptr = TypedPointer(arg);
+    if (!ptr) return nullptr;
+    DataType dtype = ptr->args[0].dtype();
+    if (dtype != DataType::Float(32) &&
+        (dtype != DataType::Float(16) || !half_.count(ptr->args[1].as<VarNode>())))
+      return nullptr;
+    return full_operand_(arg, count, mask);
+  }
+
+  // The template pitch controls DataCopyPad, while arguments 4 and 5 give
+  // the actual rectangle. Never infer a kill just from the destination
+  // access_ptr: a tail or a padded row can have the same pointer extent.
+  const VarNode *DenseLoad(const Array<PrimExpr> &args) const {
+    if (half_.empty() || args.size() != 9) return nullptr;
+    const auto *stride = args[3].as<IntImmNode>();
+    const auto *rows = args[4].as<IntImmNode>();
+    const auto *cols = args[5].as<IntImmNode>();
+    const auto *m = args[7].as<IntImmNode>();
+    const auto *n = args[8].as<IntImmNode>();
+    if (!stride || !rows || !cols || !m || !n || !args[6].as<FloatImmNode>() || m->value <= 0 ||
+        m->value > 4095 || n->value <= 0 || n->value > 32767 || rows->value != m->value ||
+        args[6].dtype() != DataType::Float(16) || cols->value != n->value || cols->value % 16 ||
+        stride->value < n->value || stride->value > 0x7fffffff)
+      return nullptr;
+    std::string name = "tl::ascend::copy_gm_to_ub<half, " + std::to_string(n->value) + ", " +
+                       std::to_string(m->value) + ">";
+    if (args[0].as<StringImmNode>()->value != name) return nullptr;
+    int64_t count = m->value * n->value;
+    const VarNode *dst = OperandBuffer(args[2], count, 2);
+    if (!dst || !half_.count(dst)) return nullptr;
+    auto shape = shapes_.Get(GetRef<Var>(dst));
+    if (!shape.defined() || shape.value()[0].as<IntImmNode>()->value != m->value ||
+        shape.value()[1].as<IntImmNode>()->value != n->value)
+      return nullptr;
+    const auto *src = TypedPointer(args[1]);
+    if (!src || src->args[0].dtype() != DataType::Float(16) ||
+        !inputs_.count(src->args[1].as<VarNode>()) ||
+        !(src->args[2].dtype().is_int() || src->args[2].dtype().is_uint()) ||
+        src->args[2].dtype().lanes() != 1)
+      return nullptr;
+    const auto *extent = src->args[3].as<IntImmNode>();
+    const auto *mask = src->args[4].as<IntImmNode>();
+    if (!extent || extent->value != count || !mask || mask->value != 1) return nullptr;
+    // A varying GM index is fine. It must not itself read a UB value or
+    // hide a pointer escape. Reject calls, loads and handle-valued indices.
+    bool safe = true;
+    PostOrderVisit(src->args[2], [&](const ObjectRef &node) {
+      if (node.as<CallNode>() || node.as<BufferLoadNode>() ||
+          (node.as<VarNode>() && node.as<VarNode>()->dtype.is_handle()))
+        safe = false;
+    });
+    return safe ? dst : nullptr;
+  }
+
   bool Analyze(const Stmt &stmt) {
     if (const auto *loop = stmt.as<ForNode>()) {
       if (!flat_loop_(loop) || !loop->annotations.empty() || loop->thread_binding.defined())
@@ -155,7 +236,7 @@ class AscendUBLiveRangeSplit {
     const auto &op = call->op;
     const auto &args = call->args;
     // Opaque operations could change vector masks, retain pointers, or bind
-    // a view. Known copies do not escape, but aren't definitions here.
+    // a view. Accept only proven dense loads as definitions.
     if (op.same_as(builtin::call_extern())) {
       const auto *s = args.empty() ? nullptr : args[0].as<StringImmNode>();
       if (!s) return false;
@@ -164,6 +245,10 @@ class AscendUBLiveRangeSplit {
           name.rfind("tl::ascend::copy_ub_to_gm<", 0) != 0 &&
           name.rfind("tl::ascend::copy_ub_to_ub<", 0) != 0)
         return false;
+      if (const auto *dst = DenseLoad(args)) {
+        Record(dst, pos, true);
+        return true;
+      }
       Exclude(eval->value);
       return true;
     }
@@ -194,8 +279,10 @@ class AscendUBLiveRangeSplit {
     // The write bit on access_ptr alone does not prove coverage. Only
     // contiguous count forms can kill the old value. A reduction destination
     // and the inputs of an in-place update must keep the previous definition.
-    const VarNode *dst = reduce ? nullptr : full_operand_(args[0], count->value, 2);
-    if (!dst) Exclude(args[0]);
+    const VarNode *dst = reduce ? nullptr : OperandBuffer(args[0], count->value, 2);
+    // The only accepted uses of a half tile are a full GM load and a
+    // full read by Cast. In particular a vector write invalidates it.
+    if (!dst || half_.count(dst)) Exclude(args[0]);
     bool independent = dst != nullptr;
     for (size_t i = 1; i < args.size(); ++i) {
       int64_t n = count->value;
@@ -205,7 +292,10 @@ class AscendUBLiveRangeSplit {
         n = extent ? extent->value : 0;
       }
       if (i == 1 || (binary && i == 2)) {
-        if (const auto *src = full_operand_(args[i], n, 1)) {
+        if (const auto *src = OperandBuffer(args[i], n, 1)) {
+          if (half_.count(src) && (!cast || !dst || half_.count(dst) ||
+                                   args[2].as<StringImmNode>()->value != "CAST_NONE"))
+            webs_.erase(src);
           if (src == dst) independent = false;
           Record(src, pos, false);
           continue;
@@ -263,6 +353,9 @@ class AscendUBLiveRangeSplit {
 
   Operand full_operand_;
   FlatLoop flat_loop_;
+  Shapes shapes_;
+  DMATiles half_;
+  DMATiles inputs_;
   size_t loop_begin_{0};
   size_t n_stmts_{0};
   std::unordered_set<std::string> names_;

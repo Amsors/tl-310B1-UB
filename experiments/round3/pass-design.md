@@ -13,7 +13,7 @@ mod = tilelang.transform.AscendSyncInsert(target, platform)(mod)
 mod = tilelang.transform.AscendSyncInsertVS(target, platform)(mod)
 ```
 
-将 [AscendUBLiveRangeSplit](../../tilelang-ascend/src/transform/common/ascend_ub_split.h) 作为 [AscendMemoryPlanning::Substitute](../../tilelang-ascend/src/transform/ascend_memory_planning.cc) 内部的候选变换。这样可以直接使用原规划器得到的真实物理大小，在同一次 pass 里比较两份方案，避免对外暴露未验证的候选 IR。Python 用已有的 `AscendMemoryPlanning()` 包装和 [PassConfigKey](../../tilelang-ascend/tilelang/transform/pass_config.py)，显式设置以下配置。
+将 [AscendUBLiveRangeSplit](../../tilelang-ascend/src/transform/common/ascend_ub_split.h) 作为 [AscendMemoryPlanning::Substitute](../../tilelang-ascend/src/transform/ascend_memory_planning.cc) 内部的候选变换。这样可以直接使用原规划器得到的真实物理大小，在同一次 pass 里比较各份方案，避免对外暴露未验证的候选 IR。Python 用已有的 `AscendMemoryPlanning()` 包装和 [PassConfigKey](../../tilelang-ascend/tilelang/transform/pass_config.py)，显式设置以下配置。
 
 ```python
 pass_configs = {
@@ -50,9 +50,27 @@ Div(gate, gate, scratch)               Div(gate, gate, scratch_ubv1)
 
 如果第一次访问总是独立完整定义，每轮都会截断进入时的旧定义。此时循环体内的使用只需要本轮到达定义，非空循环出口可以直接沿用最后一次定义。每个静态定义分量只有一个固定基址，分配数不随迭代次数变化。循环本身保留，前一轮的异步搬运还需由同步阶段单独排序。
 
+## 二维 FP16 输入的完整覆盖证明
+
+在启用上述三个选项及 `tl.ascend_ub_loop_reuse` 后，可再设置 `"tl.ascend_ub_split_dma": True`。这个额外候选把两个扫描阶段的同名输入缓冲区拆开。默认关闭。只在出现至少两个可证明的独立完整搬入时才尝试为该输入建立新版本。
+
+按 [copy_gm_to_ub 的模板实现](../../tilelang-ascend/src/tl_templates/ascend/common.h#L440-L487) 检查实际的矩形搬运。以 16×2048、分块 16×1024 为例，每个向量块处理 8 行。调用形式如下，省略类型注解。
+
+```text
+copy_gm_to_ub<half, 1024, 8>(
+    gm.read(offset, 8192), in0_ub.write(0, 8192),
+    2048, 8, 1024, half(0), 8, 1024)
+Cast(xOut_fp32.write(0, 8192), in0_ub.read(0, 8192), CAST_NONE, 8192)
+```
+
+1. 模板参数、调用实参中的有效行列、尾部的静态形状、逻辑形状表中的物理和有效形状必须一致。行数为 1 到 4095，FP16 行宽是 16 个元素的倍数，每行字节数不超过 65535。模板使用 `N, M`，形状表使用 `M, N`。
+2. GM 源必须是函数参数中的 FP16 全局缓冲区，步长为不小于列数的常量。GM 偏移允许随块和循环变化，拒绝其中隐藏的读取、调用或指针。这里继承原程序满足 GM 边界的前提，单独证明目的 UB 的覆盖范围。
+3. 目的缓冲区首地址偏移为零，指针掩码只写，元素数与实际分配相符。仅允许通过完整的 `CAST_NONE` 转为 FP32 读取。任一使用不满足要求即剔除整个对象。一维 `gamma_1d` 未纳入规则。
+4. 候选规划器按 Var 身份保存已经证明的输入集合，`LoopOverwrite` 只对这些对象的搬入截断跨迭代活跃性。集合不写入公开 IR，用户无法用同名属性声明完整覆盖。其他复制仍沿用原来的保守分析。
+
 ## 布局选择与风险
 
-原始计划和候选计划使用同一预算与放置算法。原计划超限仍运行候选变换，最终只选择跨度严格更小的版本。两者都超限时报告较小尝试的跨度和下界，保留自动选块器依赖的报错格式。非法固定地址、错误配置和其他编译异常正常传播。
+原始计划、仅拆 FP32 的候选和可选的 FP32 加二维搬运候选使用同一预算与放置算法，两个候选从同一输入独立构建。原计划超限仍运行候选变换，每次只接受跨度严格更小的版本，平局保留先前的计划。全部超限时报告最小尝试跨度和对应下界，保留自动选块器依赖的报错格式。非法固定地址、错误配置和其他编译异常正常传播。
 
 最终选中的 TIR 和规划结果一起发布，`address_map` 和 `size_map` 均按同一组 Var 生成。由 [AscendSyncInsert](../../tilelang-ascend/src/transform/ascend_sync_insert.cc) 分析物理区间重叠并处理流水线依赖。逻辑值死亡不能证明异步 DMA 已经完成，需同时检查生成的同步和设备结果。
 

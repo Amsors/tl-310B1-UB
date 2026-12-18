@@ -72,6 +72,11 @@ class PassConfigKey(str, Enum):
     Set TL_ASCEND_UB_LOOP_REUSE to include flat positive-trip serial loops.
     Keep the original kernel unless the split plan reduces its UB span."""
 
+    TL_ASCEND_UB_SPLIT_DMA = "tl.ascend_ub_split_dma"
+    """Also try independent 2D FP16 GM-to-UB loads followed by full casts.
+    Requires TL_ASCEND_UB_LIVE_RANGE_SPLIT and TL_ASCEND_UB_LOOP_REUSE.
+    Incomplete or padded rows are excluded. Disabled by default."""
+
     TL_ASCEND_AUTO_CV_COMBINE = "tl.ascend_auto_cv_combine"
     """Enable/disable TileLang CombineCV pass. Default: True.
 

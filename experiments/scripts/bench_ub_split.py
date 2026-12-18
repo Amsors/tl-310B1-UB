@@ -10,6 +10,7 @@ from time import perf_counter_ns
 import tilelang
 import torch
 from tilelang import tvm
+from tilelang.jit.adapter.libgen import resolve_compile_flags
 
 import bench_quant_loop as quant
 from bench_ub import CASES, check_offsets, init_bytes, sample
@@ -19,8 +20,26 @@ from scan_ub import EXAMPLES, capture_input, example, load_example, options, pla
 from stress_ub import BUDGET
 
 SPLIT = "tl.ascend_ub_live_range_split"
+DMA = "tl.ascend_ub_split_dma"
 ORIGINS = "tl.ascend_ub_split_origins"
 RECOVERED = ((16, 1920, 960), (16, 2880, 960), (16, 4800, 960))
+DMA_CASES = (
+    (16, 1024, 1024),
+    (16, 1088, 1088),
+    (32, 512, 512),
+    (32, 576, 576),
+    (64, 256, 256),
+    (64, 288, 288),
+    (16, 2048, 1024),
+    (16, 3072, 1024),
+    (16, 4096, 1024),
+    (16, 5120, 1024),
+    (32, 1024, 512),
+    (64, 512, 256),
+    (16, 1792, 896),
+    (16, 1920, 960),
+    (32, 896, 448),
+)
 
 
 def undo_names(before: tvm.IRModule, after: tvm.IRModule) -> dict:
@@ -79,7 +98,7 @@ def check_plan(before, config: dict, strategy: str, repeats: int = 0) -> dict:
     return result
 
 
-def compile_checked(prim, config: dict, strategy: str, result: dict):
+def compile_checked(prim, config: dict, strategy: str, result: dict, flags=None):
     """Require agreement between the pass, the full lowering and the actual JIT source."""
     cfg = options(config, strategy, BUDGET)
     with tvm.transform.PassContext(opt_level=3, config=cfg):
@@ -90,7 +109,10 @@ def compile_checked(prim, config: dict, strategy: str, result: dict):
     assert init_bytes(source) == result["peak"]
     check_offsets(source, result["buffers"])
     start = perf_counter_ns()
-    kernel = tilelang.compile(prim, out_idx=[], target="ascendc", platform="M300", pass_configs=cfg)
+    result["compiler_flags"] = resolve_compile_flags("ascendc", cfg, flags)
+    kernel = tilelang.compile(
+        prim, out_idx=[], target="ascendc", platform="M300", pass_configs=cfg, compile_flags=flags
+    )
     result["jit_ms"] = (perf_counter_ns() - start) / 1e6
     assert source == kernel.get_kernel_source(), "JIT kernel differs from fresh lowering"
     result["source_sha256"] = sha256(source.encode()).hexdigest()
@@ -184,6 +206,62 @@ def quantization(records: Records, seeds: int) -> None:
             check_quant(shape, kernels, records, seeds)
 
 
+def dma_quantization(records: Records, seeds: int) -> None:
+    """Keep tiling fixed, including when the previous best planner fails capacity."""
+    source = ROOT / "tilelang-ascend" / (EXAMPLES["quant_norm"][0] + ".py")
+    with TemporaryDirectory() as tmp:
+        manual = {
+            name: manual_copy(source.read_text(), Path(tmp) / f"{name}_input.py", inputs=mode)
+            for name, mode in (("serial", "serial"), ("manual", "split"))
+        }
+        for shape in DMA_CASES:
+            m, n, block = shape
+            args = (m, n, m, n, m, block, 1e-6, "float16")
+            func, config = example("quant_norm", args)
+            prim = quant.single_vector(func)
+            before, _ = capture_input(prim, config)
+            kernels = {}
+            for name, opts in (("original", {}), ("split", {SPLIT: True})):
+                cfg = {**config, **opts}
+                stats = check_plan(before, cfg, "loop", 11)
+                if stats["status"] == "fits":
+                    kernels[name] = compile_checked(prim, cfg, "loop", stats)
+                else:
+                    assert stats["status"] == "capacity" and stats["live"] > BUDGET
+                records.add("kernel", shape=shape, variant=name, **stats)
+            if not kernels:
+                variant = "manual" if block == n else "serial"
+                control = quant.single_vector(manual[variant](*args))
+                other, _ = capture_input(control, config)
+                if variant == "manual":
+                    check_same_body(before, other, split_inputs=True)
+                stats = check_plan(other, config, "loop", 11)
+                assert stats["status"] == "fits"
+                assert ("in1_ub" in stats["buffers"]) == (variant == "manual")
+                kernels[variant] = compile_checked(control, config, "loop", stats)
+                records.add("kernel", shape=shape, variant=variant, **stats)
+            print(shape, "control", list(kernels), stats["peak"], flush=True)
+            cfg = {**config, SPLIT: True, DMA: True}
+            improved = check_plan(before, cfg, "loop", 11)
+            if "manual" in kernels:
+                assert improved["peak"] == stats["peak"]
+            else:
+                assert improved["peak"] < stats["peak"]
+            assert sorted(improved["origins"].values()) == [
+                "in0_ub",
+                "in1_ub",
+                "tmp_fp32",
+                "tmp_fp32",
+            ]
+            for name, flags in (("dma", None), ("dma_off", ["--cce-auto-sync=off"])):
+                result = dict(improved)
+                kernels[name] = compile_checked(prim, cfg, "loop", result, flags)
+                assert ("--cce-auto-sync=off" in result["compiler_flags"]) == bool(flags)
+                records.add("kernel", shape=shape, variant=name, **result)
+            print(shape, "DMA", improved["peak"], flush=True)
+            check_quant(shape, kernels, records, seeds)
+
+
 @torch.inference_mode()
 def qwen(records: Records, seeds: int) -> None:
     case, hand = CASES["delta_output_sync"], CASES["delta_split_sync"]
@@ -241,7 +319,7 @@ def qwen(records: Records, seeds: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--suite", choices=["qwen", "quant"], default="qwen")
+    parser.add_argument("--suite", choices=["qwen", "quant", "dma"], default="qwen")
     parser.add_argument("--seeds", type=int, default=101)
     args = parser.parse_args()
     if args.seeds <= 0 or not __debug__:
@@ -258,6 +336,8 @@ def main() -> None:
     )
     if args.suite == "qwen":
         qwen(records, args.seeds)
+    elif args.suite == "dma":
+        dma_quantization(records, args.seeds)
     else:
         quantization(records, args.seeds)
     records.add("end", **board())

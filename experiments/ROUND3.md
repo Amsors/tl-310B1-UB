@@ -55,6 +55,53 @@
 
 初次扩大回归时 130 项通过、10 项失败。7 项在 NPU 上随机初始化或做参考比较时遇到 CANN 与 TVM 的冲突，独立重编译的 `189f0002` 也复现 7 项失败。另 3 项显式指定 A3，310B1 无法加载其设备内核。保留原测试，另用[临时 M300 适配](scripts/check_m300_regressions.py)将参考计算和输入生成放在 CPU 并修改向量映射，10 项均通过。这些适配测试不能证明 A3 行为。
 
+## 阶段三 · 对齐的二维搬入
+
+为上面的循环方案再打开 `tl.ascend_ub_split_dma`。只有对齐、完整覆盖目的区的二维 FP16 输入搬入，且该缓冲区只被完整的 FP32 转换读取时，才允许把两次搬入视作独立定义。完整性由模板参数、实际有效行列、指针与物理分配共同决定。一次不满足条件的访问就会排除整个对象。详见[证明与限制](round3/pass-design.md#二维-fp16-输入的完整覆盖证明)。
+
+板上 CANN 9.0.0 的 `aarch64-linux/data/platform_config/Ascend310B1.ini` 标明 NpuArch 为 3002。AICoreSpec 的 `ub_size` 为 253952 B，VectorCoreSpec 为 262144 B。本轮沿用[规划器](../tilelang-ascend/src/transform/ascend_memory_planning.cc#L38)和[当前 AscendC 路径](../tilelang-ascend/src/target/codegen_ascend.cc#L40)的 196352 B 限制。下文的超限和恢复都针对这一编译预算，不推断物理容量或能否安全扩大预算。
+
+### 相同样本复扫
+
+[复扫记录](round3/dma-scan.jsonl)逐条核对前一阶段的输入、原方案与结果。三批样本有交集。没有发现原先通过的配置被拒绝或跨度增大。降幅中位数相对原方案，只计原先已通过且变小的样本。
+
+| 样本 | 原方案 | 仅拆 FP32 | 加二维搬入 | 原先通过且变小 | 中位降幅 |
+|---|---:|---:|---:|---:|---:|
+| 原始示例，16 类 | 220/248 | 221/248 | **227/248** | 40 | 15.12% |
+| 调研时的单向量版本 | 19/32 | 20/32 | **22/32** | 19 | 14.83% |
+| 单向量，三次迭代 | 45/93 | 49/93 | **53/93** | 45 | 14.82% |
+
+248 组原始示例的改善仍全部来自融合量化。未通过的 21 组中，20 组超过预算，另有 1 组固定地址冲突。93 组中新增的 4 个三次迭代输入与列分块为 16×2976 / 992、16×3072 / 1024、32×1536 / 512、64×768 / 256。
+
+### 设备验证
+
+[固定分块数据](round3/dma.jsonl)使用相同的 M300 单向量映射。表中大于 196352 B 的值表示该策略的同时活跃下界，成功的值对应实际生成的 `InitBuffer` 大小。每组同时编译默认毕昇选项和显式 `--cce-auto-sync=off` 两个自动版，保持 TileLang 的自动同步开启。两者的 AscendC 源码与地址相同，二进制摘要不同。
+
+| 输入 | 分块 | 原方案 | 仅拆 FP32 | 加二维搬入 | 设备对照 |
+|---|---|---:|---:|---:|---|
+| 16×1024 | 16×1024 | 207552 | 207520 | **174752** | 同序手写拆分 |
+| 16×1088 | 16×1088 | 220768 | 220736 | **185920** | 同序手写拆分 |
+| 32×512 | 32×512 | 204992 | 204928 | **172160** | 同序手写拆分 |
+| 32×576 | 32×576 | 230976 | 230912 | **194048** | 同序手写拆分 |
+| 64×256 | 64×256 | 207680 | 207552 | **174784** | 同序手写拆分 |
+| 64×288 | 64×288 | 232832 | 232704 | **195840** | 同序手写拆分 |
+| 16×2048、16×3072、16×4096、16×5120 | 16×1024 | 219808 | 207520 | **187040** | 依次搬入，191136 B |
+| 32×1024 | 32×512 | 219264 | 204928 | **186496** | 依次搬入，188544 B |
+| 64×512 | 64×256 | 222912 | 207552 | **190144** | 依次搬入，191168 B |
+| 16×1792 | 16×896 | 192928 | 182176 | **164256** | 原核和仅拆 FP32 |
+| 16×1920 | 16×960 | 206368 | 194848 | **175648** | 仅拆 FP32 |
+| 32×896 | 32×448 | 192000 | 179456 | **163328** | 原核和仅拆 FP32 |
+
+以 16×2048 为例，每个向量块有 8 行，两路输入各占 16384 B。原先两次扫描间共用名字，第一次搬入前的值又可能跨迭代保留。拆分后为每路第二次扫描创建独立变量，完整搬入切断跨迭代的旧值。相对仅拆 FP32 的方案，下界再降 20480 B，最终留出 9312 B。一维权重 `gamma_1d` 仍保留原处理，不能把它也视为完整二维写入。
+
+[临时对照生成器](scripts/probe_ub_split.py)只改实验副本。6 个整行形状使用手写拆分，每条算术和搬运指令的顺序与原核一致，逆替换后检验整段 TIR。另 6 个多轮形状在旧规划器下改成读入第一路并立即转成 FP32，再利用同一 FP16 空间读取第二路。这个对照改变了搬运与转换的先后，保持分块、算术依赖和归约顺序。其余 3 个形状使用此前已通过的同分块内核。自动版始终从原算子生成。
+
+共 15 个形状，每个 101 组输入。1515 组的三路设备输出全部与各自对照逐字节一致。与 CPU 参考比较，FP16 加法结果一致，FP32 缩放因子最大绝对误差为 2.38×10⁻⁷，49126400 个 INT8 元素中 26 个相差 1，离舍入中点最大 3.82×10⁻⁶。另一次独立运行的 9 个多轮形状输出摘要一致。此处的 15 组与阶段二有重叠。
+
+[同步测试](../tilelang-ascend/testing/python/language/test_ascend_ub_split.py)同时检查第一次和第二次搬入后的 MTE2_V 事件，及向量读取结束后允许覆盖同址空间的 V_MTE2 事件，包括循环回边。19 个反例覆盖尾行尾列、模板或形状不符、偏移、读写掩码、GM 索引中的 UB 读取和不完整转换等情形。
+
+本阶段的定向编译与同步测试共通过 161 项，其中 55 项直接针对拆分。过滤的 7 项原始设备测试和单独的 3 项 A3 测试沿用阶段二说明的临时适配，10 项在 M300 上复测通过。随附[离线检查](scripts/audit_round3.py)会核对对照缺失、策略退化、地址越界、源代码不一致及设备摘要异常。原始二进制需在板上重新构建。
+
 ## 复跑
 
 先按[环境指南](../REPRODUCE.md#3-构建-tilelang-并验证-npu)完成一次构建。以下命令在仓库根目录执行，每次使用新的输出目录和 JIT 缓存。
@@ -64,21 +111,23 @@ source ascend310b/run_310b.sh
 export TL_PLATFORM=M300 OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
 export PYTHONPATH="$PWD/models:$PWD/experiments/scripts:$PYTHONPATH"
 export LD_LIBRARY_PATH="$PWD/tilelang-ascend/build/tvm:${LD_LIBRARY_PATH:-}"
-unset TL_ASCEND_UB_STRATEGY TILELANG_LIBRARY_PATH
+unset TL_ASCEND_UB_STRATEGY TILELANG_LIBRARY_PATH TL_CCE_AUTO_SYNC TL_CCE_OPT_LEVEL
 cmake --build tilelang-ascend/build -j2 --target tilelang tilelang_module
 mkdir -p experiments/output
 out=$(mktemp -d experiments/output/ub03.XXXXXXXX)
 export TILELANG_CACHE_DIR="$PWD/$out/jit"
 td=tilelang-ascend/testing/python/language
-python -m pytest -q "$td"/test_ascend_{ub_split,ub_strategy}.py
+python -m pytest -q "$td"/test_ascend_{ub_split,ub_strategy,memory_planning,sync_insert,sync_insert_one_trip}.py -k 'not test_npu'
 python experiments/scripts/bench_ub_split.py "$out/qwen.jsonl" --seeds 101
 ```
 
-同一终端复跑第二阶段。设备实验和扫描的完整数据随仓库保存，压力测试的 JSONL 按需生成。只检查随附数据时直接执行最后一行，不需要 TileLang 或设备。
+同一终端复跑第二、三阶段。设备实验和扫描的完整数据随仓库保存，压力测试的 JSONL 按需生成。只检查随附数据时直接执行最后一行，不需要 TileLang 或设备。
 
 ```bash
 python experiments/scripts/bench_ub_split.py "$out/quant.jsonl" --suite quant --seeds 101
 python experiments/scripts/scan_ub_split.py "$out/scan.jsonl"
+python experiments/scripts/bench_ub_split.py "$out/dma.jsonl" --suite dma --seeds 101
+python experiments/scripts/scan_ub_split.py "$out/dma-scan.jsonl" --dma
 python experiments/scripts/stress_ub_split.py "$out/stress.jsonl"
 python experiments/scripts/check_m300_regressions.py
 python -S experiments/scripts/audit_round3.py --traces "$out/stress.jsonl"

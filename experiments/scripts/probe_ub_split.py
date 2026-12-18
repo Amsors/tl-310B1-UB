@@ -13,8 +13,23 @@ from stress_ub import BUDGET
 import tilelang
 
 
-def manual_copy(original, tmp_path):
-    """Split only the three independent values on the two aligned paths."""
+def _serial_inputs(fast: str, second_dst: str) -> str:
+    """Independent control for large tiles. Cast x1 before reloading its slot with x2."""
+    copy = "T.copy(x2[row_start : row_start + ROWS, col_off : col_off + block_N], in1_ub)"
+    first = "T.tile.cast(xOut_fp32, in0_ub, mode=CAST_MODE, count=tile_elements)"
+    second = f"T.tile.cast({second_dst}, in1_ub, mode=CAST_MODE, count=tile_elements)"
+    pad, nested = " " * 24, " " * 28
+    old = f"{copy}\n{pad}if need_cast:\n{nested}{first}\n{nested}{second}\n{pad}else:"
+    reload = copy.replace("in1_ub", "in0_ub")
+    cast = second.replace("in1_ub", "in0_ub")
+    new = f"if need_cast:\n{nested}{first}\n{nested}{reload}\n{nested}{cast}\n{pad}else:\n{nested}{copy}"
+    assert fast.count(old) == 1
+    return fast.replace(old, new)
+
+
+def manual_copy(original, tmp_path, *, inputs="original"):
+    """Split three FP32 values. Optionally use separate or sequential FP16 input slots."""
+    assert inputs in ("original", "split", "serial")
     declaration = "            tmp_fp32 = T.alloc_ub([ROWS, block_N], acc_dtype)"
     assert original.count(declaration) == 1
     declarations = [
@@ -51,6 +66,16 @@ def manual_copy(original, tmp_path):
             "T.tile.add(xOut_fp32, xOut_fp32, tmp_fp32)",
         ],
     )
+    if inputs == "serial":
+        first = _serial_inputs(first, "tmp_fp32")
+        second = _serial_inputs(second, "tmp_second")
+    elif inputs == "split":
+        for name in ("in0_ub", "in1_ub"):
+            decl = f"            {name} = T.alloc_ub([ROWS, block_N], dtype)"
+            fresh = name + "_second"
+            assert first.count(decl) == 1
+            first = first.replace(decl, decl + "\n" + decl.replace(name, fresh))
+            second = second.replace(name, fresh)
     tmp_path.write_text(first + marker + second)
     spec = importlib.util.spec_from_file_location(tmp_path.stem, tmp_path)
     mod = importlib.util.module_from_spec(spec)
@@ -58,8 +83,8 @@ def manual_copy(original, tmp_path):
     return mod._kernel_impl.__wrapped__
 
 
-def check_same_body(pre0, pre1):
-    """Erase only the two extra allocations and rename back, then compare the whole TIR body."""
+def check_same_body(pre0, pre1, *, split_inputs=False):
+    """Erase the extra allocations and rename back, then compare the whole TIR body."""
     tvm = tilelang.tvm
     tir = tvm.tir
 
@@ -67,18 +92,22 @@ def check_same_body(pre0, pre1):
         ((_, func),) = mod.functions_items()
         return func.body
 
-    targets = {"tmp_product", "tmp_second"}
+    changes = {"tmp_product": "tmp_fp32", "tmp_second": "tmp_fp32"}
+    if split_inputs:
+        changes.update(in0_ub_second="in0_ub", in1_ub_second="in1_ub")
+    targets = set(changes)
+    expected = targets | set(changes.values())
     allocs = {}
 
     def identify(stmt):
-        if isinstance(stmt, tir.Allocate) and stmt.buffer_var.name in targets | {"tmp_fp32"}:
+        if isinstance(stmt, tir.Allocate) and stmt.buffer_var.name in expected:
             assert stmt.buffer_var.name not in allocs
             allocs[stmt.buffer_var.name] = stmt
 
     tir.stmt_functor.post_order_visit(body(pre1), identify)
-    assert set(allocs) == targets | {"tmp_fp32"}
-    base = allocs["tmp_fp32"]
-    for name in targets:
+    assert set(allocs) == expected
+    for name, old in changes.items():
+        base = allocs[old]
         other = allocs[name]
         assert base.dtype == other.dtype
         assert (
@@ -94,7 +123,7 @@ def check_same_body(pre0, pre1):
 
     clean = tir.stmt_functor.ir_transform(body(pre1), None, remove, ["tir.Allocate"])
     clean = tir.stmt_functor.substitute(
-        clean, {allocs[name].buffer_var: base.buffer_var for name in targets}
+        clean, {allocs[name].buffer_var: allocs[old].buffer_var for name, old in changes.items()}
     )
 
     # AscendStorageRewrite may sort the function-entry allocation declarations
