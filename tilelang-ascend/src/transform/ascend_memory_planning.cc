@@ -195,9 +195,11 @@ private:
       if (!target.defined()) return func;
       auto model = target.value()->GetAttr<String>("model").value_or(String(""));
       if (model != "ascendc" && model != "auto") return func;
-      return AscendUBLiveRangeSplit([this](const PrimExpr &arg, int64_t n, int mask) {
+      auto operand = [this](const PrimExpr &arg, int64_t n, int mask) {
         return FullUBOperand(arg, n, mask);
-      }).Rewrite(func);
+      };
+      auto flat = [this](const ForNode *loop) { return IsFlatLoop(loop); };
+      return AscendUBLiveRangeSplit(operand, flat).Rewrite(func);
     }
 
   private:

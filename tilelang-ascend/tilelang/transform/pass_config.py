@@ -69,6 +69,7 @@ class PassConfigKey(str, Enum):
     TL_ASCEND_UB_LIVE_RANGE_SPLIT = "tl.ascend_ub_live_range_split"
     """Split independent full definitions of dense FP32 UB temporaries.
     Opt-in for M300 AscendC with compact placement and automatic sync.
+    Set TL_ASCEND_UB_LOOP_REUSE to include flat positive-trip serial loops.
     Keep the original kernel unless the split plan reduces its UB span."""
 
     TL_ASCEND_AUTO_CV_COMBINE = "tl.ascend_auto_cv_combine"

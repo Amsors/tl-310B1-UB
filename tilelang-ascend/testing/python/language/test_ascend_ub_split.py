@@ -36,7 +36,7 @@ def _example() -> tuple:
 def _module(
     bufs, seq, *, platform="M300", model="ascendc", fixed=None, padded=None
 ) -> tvm.IRModule:
-    body = tir.SeqStmt(seq)
+    body = seq[0] if len(seq) == 1 else tir.SeqStmt(seq)
     for buf in reversed(bufs):
         body = tir.Allocate(buf.data, buf.dtype, buf.shape, tir.const(True, "bool"), body)
     func = tir.PrimFunc([], body).with_attr("npu_platform", platform)
@@ -210,3 +210,95 @@ def test_unsafe_or_ambiguous_boundaries(hazard: str) -> None:
     result = _plan(mod)
     assert ORIGINS not in result.attrs
     tvm.ir.assert_structural_equal(result, _plan(mod, split=False))
+
+
+def _serial(seq, trips=3) -> tir.For:
+    body = seq[0] if len(seq) == 1 else tir.SeqStmt(seq)
+    return tir.For(tir.Var("i", "int32"), 0, trips, tir.ForKind.SERIAL, body)
+
+
+@pytest.mark.parametrize("trips", [1, 2, 3, 100000])
+def test_version_count_does_not_depend_on_trip_count(trips: int) -> None:
+    bufs, seq = _example()
+    # Every iteration starts with a full definition. The exit consumes the
+    # last value, never the first one or a copy allocated on each iteration.
+    mod = _module(bufs, [_serial(seq[:-1], trips), seq[-1]])
+    result = _plan(mod, loop=True)
+    assert dict(result.attrs[ORIGINS]) == {"s_ubv1": "s"}
+    assert len(result.attrs["address_map"]) == 8
+    assert int(result.attrs["tl.ascend_ub_bytes"]) == 1280
+    body = result.body
+    while isinstance(body, tir.Allocate):
+        body = body.body
+    assert int(body[0].extent) == trips
+    assert body[1].value.args[1].args[1].name == "s_ubv1"
+    _check_undo(mod["main"], result)
+    assert ORIGINS not in _plan(mod).attrs
+
+
+@pytest.mark.parametrize("case", ["zero", "dynamic", "nested", "carried", "conditional"])
+def test_nonuniform_or_loop_carried_definition(case: str) -> None:
+    bufs, seq = _example()
+    a, b, s, u, v, w, _ = bufs
+    if case == "carried":
+        # pre = s*b, s = w*pre. For a=1,b=2,s=1, w=8 this yields
+        # 16,256,4096. Binding the first read to the entry value yields 16.
+        pre = _tile("pre")
+        bufs.append(pre)
+        seq[4] = _mul(s, w, pre)
+        loop = _serial([_mul(pre, s, b), *seq])
+    elif case == "zero":
+        loop = _serial(seq, 0)
+    elif case == "dynamic":
+        loop = _serial(seq, tir.Var("n", "int32"))
+    elif case == "nested":
+        loop = _serial([_serial(seq)])
+    else:
+        loop = _serial([*seq[:4], tir.IfThenElse(tir.const(True, "bool"), seq[4], None), seq[5]])
+    mod = _module(bufs, [_mul(s, a, a), loop, _mul(u, s, v)])
+    result = _plan(mod, loop=True)
+    assert ORIGINS not in result.attrs
+    tvm.ir.assert_structural_equal(result, _plan(mod, loop=True, split=False))
+
+
+def test_synchronization_protects_dma_source_across_aliasing_back_edge() -> None:
+    bufs, seq = _example()
+    out = bufs[-1]
+    gm = tir.decl_buffer((64,), "float32", name="output")
+    dma = tir.Evaluate(
+        tir.call_extern(
+            "handle",
+            "tl::ascend::copy_ub_to_gm<float, 64>",
+            out.access_ptr("r"),
+            gm.access_ptr("w"),
+            64,
+            1,
+            64,
+            64,
+        )
+    )
+    mod = _module(bufs, [_serial([*seq, dma])])
+    planned = _plan(mod, loop=True)
+    assert ORIGINS in planned.attrs
+    addr = planned.attrs["address_map"]
+    assert int(addr[out.data]) == int(addr[bufs[3].data])
+    with tvm.transform.PassContext(config={"tl.ascend_auto_sync": True}):
+        synced = tilelang.transform.AscendSyncInsert(planned.attrs["target"], "M300")(
+            tvm.IRModule({"main": planned})
+        )["main"]
+    body = synced.body
+    while isinstance(body, tir.Allocate):
+        body = body.body
+    assert isinstance(body, tir.For)
+    calls = [s.value for s in body.body if isinstance(s, tir.Evaluate)]
+    end = next(i for i, c in enumerate(calls) if tvm.ir.structural_equal(c, dma.value))
+    overwrite = next(i for i, c in enumerate(calls) if tvm.ir.structural_equal(c, seq[1].value))
+    crossing = (calls * 2)[end + 1 : len(calls) + overwrite]
+    events = [
+        (c.op.name, int(c.args[1]))
+        for c in crossing
+        if c.op.name in ("tl.ascend_auto_set_flag", "tl.ascend_auto_wait_flag")
+        and c.args[0].value == "MTE3_V"
+    ]
+    assert [kind for kind, _ in events] == ["tl.ascend_auto_set_flag", "tl.ascend_auto_wait_flag"]
+    assert events[0][1] == events[1][1]

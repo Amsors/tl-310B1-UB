@@ -22,9 +22,11 @@ namespace tl {
 class AscendUBLiveRangeSplit {
  public:
   using Operand = std::function<const VarNode *(const PrimExpr &, int64_t, int)>;
+  using FlatLoop = std::function<bool(const ForNode *)>;
   using Shapes = Map<Var, Array<PrimExpr>>;
 
-  explicit AscendUBLiveRangeSplit(Operand full_operand) : full_operand_(std::move(full_operand)) {}
+  AscendUBLiveRangeSplit(Operand full_operand, FlatLoop flat_loop)
+      : full_operand_(std::move(full_operand)), flat_loop_(std::move(flat_loop)) {}
 
   PrimFunc Rewrite(PrimFunc f) {
     auto shapes = f->GetAttr<Shapes>("logic_buffer_shapes").value_or(Shapes{});
@@ -53,11 +55,7 @@ class AscendUBLiveRangeSplit {
         break;
       }
     }
-    const auto *seq = body.as<SeqStmtNode>();
-    if (!seq || webs_.empty()) return f;
-    for (const auto &stmt : seq->seq) {
-      if (!AnalyzeCall(stmt)) return f;
-    }
+    if (webs_.empty() || !Analyze(body)) return f;
 
     // Names are also keys in AscendC codegen and synchronization. Use
     // declaration order, never hash iteration order, to break naming ties.
@@ -126,6 +124,29 @@ class AscendUBLiveRangeSplit {
     });
   }
 
+  bool Analyze(const Stmt &stmt) {
+    if (const auto *loop = stmt.as<ForNode>()) {
+      if (!flat_loop_(loop) || !loop->annotations.empty() || loop->thread_binding.defined())
+        return false;
+      // IsFlatLoop guarantees a nonempty positive-trip serial loop with
+      // direct calls only. One static definition site gets one address,
+      // reused on every trip. The last definition dominates the loop exit.
+      loop_begin_ = n_stmts_;
+      for (const auto &item : loop->body.as<SeqStmtNode>()->seq) {
+        if (!AnalyzeCall(item)) return false;
+      }
+      loop_begin_ = 0;
+      return true;
+    }
+    if (const auto *seq = stmt.as<SeqStmtNode>()) {
+      for (const auto &item : seq->seq) {
+        if (!Analyze(item)) return false;
+      }
+      return true;
+    }
+    return AnalyzeCall(stmt);
+  }
+
   bool AnalyzeCall(const Stmt &stmt) {
     const auto *eval = stmt.as<EvaluateNode>();
     const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
@@ -146,7 +167,10 @@ class AscendUBLiveRangeSplit {
       Exclude(eval->value);
       return true;
     }
-    if (op.same_as(ascend_pipe_barrier())) {
+    if (op.same_as(ascend_pipe_barrier()) || op.same_as(ascend_fill()) ||
+        op.same_as(ascend_reduce()) || op.same_as(ascend_broadcast()) ||
+        op.same_as(ascend_clamp()) || op.same_as(ascend_round()) || op.same_as(ascend_max()) ||
+        op.same_as(ascend_mul_add_dst())) {
       Exclude(eval->value);
       return true;
     }
@@ -197,11 +221,13 @@ class AscendUBLiveRangeSplit {
     auto it = webs_.find(var);
     if (it == webs_.end()) return;
     auto &webs = it->second;
-    if (definition) webs.emplace_back();
-    if (webs.empty()) {
-      webs_.erase(it);  // No dominating whole-buffer definition.
+    // A read before the first overwrite in a loop could reach the final
+    // definition from the *previous* iteration. Reject this entire object.
+    if (!definition && (webs.empty() || webs.back().back() < loop_begin_)) {
+      webs_.erase(it);
       return;
     }
+    if (definition) webs.emplace_back();
     auto &web = webs.back();
     if (web.empty() || web.back() != pos) web.push_back(pos);
   }
@@ -236,6 +262,8 @@ class AscendUBLiveRangeSplit {
   };
 
   Operand full_operand_;
+  FlatLoop flat_loop_;
+  size_t loop_begin_{0};
   size_t n_stmts_{0};
   std::unordered_set<std::string> names_;
   std::vector<Var> order_;

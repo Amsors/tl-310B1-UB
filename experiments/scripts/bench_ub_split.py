@@ -4,19 +4,23 @@ import argparse
 from hashlib import sha256
 from pathlib import Path
 from statistics import median
+from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 
 import tilelang
 import torch
 from tilelang import tvm
 
+import bench_quant_loop as quant
 from bench_ub import CASES, check_offsets, init_bytes, sample
-from common import Records, board
-from scan_ub import capture_input, options, plan
+from common import ROOT, Records, board
+from probe_ub_split import check_same_body, manual_copy
+from scan_ub import EXAMPLES, capture_input, example, load_example, options, plan
 from stress_ub import BUDGET
 
 SPLIT = "tl.ascend_ub_live_range_split"
 ORIGINS = "tl.ascend_ub_split_origins"
+RECOVERED = ((16, 1920, 960), (16, 2880, 960), (16, 4800, 960))
 
 
 def undo_names(before: tvm.IRModule, after: tvm.IRModule) -> dict:
@@ -100,6 +104,86 @@ def as_bytes(outputs) -> bytes:
     return b"".join(x.contiguous().numpy().tobytes() for x in outputs)
 
 
+def quant_kernels(shape: tuple, manual_factory, records: Records) -> dict:
+    """Keep the input shape, tiling, thread mapping and reduction order fixed."""
+    m, n, block = shape
+    args = (m, n, m, n, m, block, 1e-6, "float16")
+    func, config = example("quant_norm", args)
+    prim = quant.single_vector(func)
+    before, _ = capture_input(prim, config)
+    variants = [("original", prim, before), ("split", prim, before)]
+    if shape in RECOVERED:
+        manual = quant.single_vector(manual_factory(*args))
+        other, _ = capture_input(manual, config)
+        check_same_body(before, other)
+        variants.append(("manual", manual, other))
+    kernels = {}
+    for name, func, mod in variants:
+        cfg = {**config, SPLIT: name == "split"}
+        stats = check_plan(mod, cfg, "loop", 31)
+        print(shape, name, stats["status"], stats.get("peak"), stats.get("origins"), flush=True)
+        if name == "original" and shape in RECOVERED:
+            assert stats["status"] == "capacity" and stats["live"] > BUDGET
+        else:
+            assert stats["status"] == "fits"
+            if shape in RECOVERED:
+                assert stats["peak"] <= 194848
+            kernels[name] = compile_checked(func, cfg, "loop", stats)
+        records.add("kernel", shape=shape, variant=name, **stats)
+    assert len(kernels) == 2
+    return kernels
+
+
+@torch.inference_mode()
+def check_quant(shape: tuple, kernels: dict, records: Records, seeds: int) -> None:
+    m, n, _ = shape
+    golden = load_example(EXAMPLES["quant_norm"][0]).golden_add_rms_norm_dynamic_quant
+    digest = sha256()
+    worst = {}
+    changed = 0
+    for seed in range(seeds):
+        host = quant.inputs(m, n, seed)
+        ref = golden(*host)
+        inputs = [x.npu() for x in host]
+        previous = None
+        for name, kernel in kernels.items():
+            outputs = [
+                torch.full_like(x, torch.nan if x.is_floating_point() else -128).npu() for x in ref
+            ]
+            kernel(*inputs, *outputs)
+            result = [x.cpu() for x in outputs]
+            assert not (result[0] == -128).any()
+            bits = as_bytes(result)
+            assert previous is None or bits == previous, (shape, seed, name)
+            previous = bits
+        # Once all output bytes agree, a single CPU comparison covers both kernels.
+        metrics = quant.compare(host, ref, result)
+        changed += metrics["changed"]
+        for key, value in metrics.items():
+            if key.startswith("max_"):
+                worst[key] = max(worst.get(key, 0), value)
+        digest.update(previous)
+    print(shape, seeds, "bitwise identical", changed, worst, flush=True)
+    records.add(
+        "checks",
+        shape=shape,
+        seeds=seeds,
+        bitwise=True,
+        cpu_int8_changed=changed,
+        sha256=digest.hexdigest(),
+        **worst,
+    )
+
+
+def quantization(records: Records, seeds: int) -> None:
+    source = ROOT / "tilelang-ascend" / (EXAMPLES["quant_norm"][0] + ".py")
+    with TemporaryDirectory() as tmp:
+        manual = manual_copy(source.read_text(), Path(tmp) / "quant_split_control.py")
+        for shape in (*RECOVERED, *quant.CASES):
+            kernels = quant_kernels(shape, manual, records)
+            check_quant(shape, kernels, records, seeds)
+
+
 @torch.inference_mode()
 def qwen(records: Records, seeds: int) -> None:
     case, hand = CASES["delta_output_sync"], CASES["delta_split_sync"]
@@ -157,6 +241,7 @@ def qwen(records: Records, seeds: int) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--suite", choices=["qwen", "quant"], default="qwen")
     parser.add_argument("--seeds", type=int, default=101)
     args = parser.parse_args()
     if args.seeds <= 0 or not __debug__:
@@ -164,13 +249,17 @@ def main() -> None:
     records = Records(args.output)
     records.add(
         "run",
+        suite=args.suite,
         seeds=args.seeds,
         platform="M300",
         budget=BUDGET,
         library_sha256=sha256(Path(tilelang._LIB_PATH).read_bytes()).hexdigest(),
         **board(),
     )
-    qwen(records, args.seeds)
+    if args.suite == "qwen":
+        qwen(records, args.seeds)
+    else:
+        quantization(records, args.seeds)
     records.add("end", **board())
 
 
