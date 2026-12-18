@@ -1928,12 +1928,20 @@ void CodeGenTileLangAscend::ReduceOpCodegen(const CallNode *op) {
     const char *kind = kind_name == "reduce_sum"   ? "kSum"
                        : kind_name == "reduce_max" ? "kMax"
                                                    : "kMin";
+    // On M300 the helper runs a scalar GetValue/SetValue loop. The sync
+    // analysis models it as PIPE_V, which alone cannot order scalar access.
+    if (platform_ == "M300") {
+      this->stream << "AscendC::PipeBarrier<PIPE_ALL>();\n";
+      this->PrintIndent();
+    }
     this->stream << "tl::ascend::reduce_2d<float, reduce2d_v2::Reduce2DKind::"
                  << kind << ", " << clear_str << ", " << params[1] << ", " << n
                  << ", -1, " << physical_row << ", "
                  << (platform_ == "A3" ? "true" : "false") << ">(";
     this->stream << var_names[0] << ", " << var_names[1] << ", " << var_names[2]
                  << ");\n";
+    if (platform_ == "M300")
+      EmitVectorCall("AscendC::PipeBarrier<PIPE_ALL>", {});
     return;
   }
 
@@ -2312,6 +2320,9 @@ void CodeGenTileLangAscend::BroadcastOpCodegen(const CallNode *op) {
   const size_t dim_index = has_tmp ? 4 : 3;
   int dim = op->args[dim_index].as<IntImmNode>()->value;
 
+  // M300 Broadcast can read and write UB with scalar instructions as well.
+  if (platform_ == "M300")
+    EmitVectorCall("AscendC::PipeBarrier<PIPE_ALL>", {});
   this->PrintIndent();
   this->stream << op_name << "(";
   // 1. Dst Buffer
@@ -2327,6 +2338,8 @@ void CodeGenTileLangAscend::BroadcastOpCodegen(const CallNode *op) {
   // Src Shape Array
   PrintConstArray(op, dim_index + 1 + dim, dim);
   this->stream << ");\n";
+  if (platform_ == "M300")
+    EmitVectorCall("AscendC::PipeBarrier<PIPE_ALL>", {});
 }
 
 void CodeGenTileLangAscend::TailUnaryOpCodegen(const CallNode *op) {
@@ -2946,9 +2959,9 @@ void CodeGenTileLangAscend::ReinterpretCastCodegen(const CallNode *op) {
     var_names.push_back(var_name);
   }
   this->PrintIndent();
-  this->stream << "AscendC::LocalTensor"
-               << "<" << Downcast<StringImm>(op->args[2])->value << "> "
-               << var_names[0] << " = " << var_names[1] << "."
+  // The destination was declared by the Allocate node. Rebinding it also
+  // keeps the view visible after the current lexical scope.
+  this->stream << var_names[0] << " = " << var_names[1] << "."
                << "ReinterpretCast"
                << "<" << Downcast<StringImm>(op->args[2])->value << ">"
                << "();\n";
@@ -3397,6 +3410,10 @@ void CodeGenTileLangAscend::EmitSelectedRawCast(
 void CodeGenTileLangAscend::EmitSelectedRawBroadcast(
     const tl::SelectedCallView &view) {
   const Array<PrimExpr> &args = view.semantic_args();
+  if (platform_ == "M300") {
+    Call helper(view.call()->dtype, view.call()->op, args, view.call()->span);
+    return BroadcastOpCodegen(helper.get());
+  }
   std::string name = "tl::ascend::" + Downcast<StringImm>(args[0])->value;
   ICHECK(!name.empty() && name.back() == '>');
   name.insert(name.size() - 1, ", false");
@@ -3474,6 +3491,13 @@ void CodeGenTileLangAscend::EmitSelectedRawClamp(
 
   auto emit = [&](const std::string &api, const std::string &input,
                   const PrimExpr &scalar) {
+    // M300 uses the count overload for the same reason as scalar arithmetic.
+    // A placeholder mask can leave the destination's old UB contents intact.
+    if (this->platform_ == "M300") {
+      EmitVectorCall(api + "<" + type + ">",
+                     {dst, input, PrintExpr(scalar), PrintExpr(args.back())});
+      return;
+    }
     std::vector<std::string> args{dst,
                                   input,
                                   PrintExpr(scalar),

@@ -30,7 +30,7 @@ def _fill(dst):
     return tir.Evaluate(tir.call_extern("handle", "AscendC::Duplicate", dst.access_ptr("w")))
 
 
-def _run(buffers, statements, b_offset=0, scalars=()):
+def _run(buffers, statements, b_offset=0, scalars=(), platform="A3"):
     body = statements[0] if len(statements) == 1 else tir.SeqStmt(statements)
     offsets = {"a": 0, "b": b_offset, "tmp": 4096, "other": 8192}
     for name in offsets:
@@ -46,7 +46,7 @@ def _run(buffers, statements, b_offset=0, scalars=()):
     function = function.with_attr("size_map", {buffers[name].data: 256 for name in offsets})
     target = tvm.target.Target("c -keys=ascend -model=ascendc")
     with tvm.transform.PassContext(config={"tl.ascend_auto_sync": True}):
-        module = tilelang.transform.AscendSyncInsert(target, "A3")(tvm.IRModule({"main": function}))
+        module = tilelang.transform.AscendSyncInsert(target, platform)(tvm.IRModule({"main": function}))
     return module["main"]
 
 
@@ -111,6 +111,25 @@ def _reader_sequence(buffers, destination):
         _copy("copy_ub_to_ub", buffers["a"], buffers["tmp"]),
         _copy("copy_ub_to_ub", buffers["tmp"], buffers[destination]),
     ]
+
+
+@pytest.mark.parametrize("offset", [0, 128, 256])
+def test_m300_scalar_argument_observes_writes_and_protects_aliases(offset):
+    buffers = _buffers()
+    producer = _fill(buffers["a"])
+    # A scalar value nested in a vector instruction lowers to GetValue.
+    # Reusing its UB bytes also needs to respect this outstanding scalar read.
+    scalar = tir.BufferLoad(buffers["a"], [32]) + tir.const(1.0, "float32")
+    consume = tir.Evaluate(tir.call_extern(
+        "handle", "AscendC::Duplicate", buffers["tmp"].access_ptr("w"), scalar, 64,
+    ))
+    overwrite = _copy("copy_gm_to_ub", buffers["input"], buffers["b"])
+    function = _run(buffers, [producer, consume, overwrite], b_offset=offset, platform="M300")
+    _assert_handoff(function, "V_S", producer, consume)
+    if offset < 256:
+        _assert_handoff(function, "S_MTE2", consume, overwrite)
+    else:
+        assert "S_MTE2" not in _events(function)
 
 
 @pytest.mark.parametrize("destination,b_offset,needs_event", [("a", 0, True), ("b", 0, True), ("b", 128, True), ("b", 256, False)])

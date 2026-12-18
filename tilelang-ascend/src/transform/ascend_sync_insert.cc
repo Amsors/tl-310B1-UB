@@ -1313,6 +1313,24 @@ private:
     std::vector<BufferAccess> accesses;
 
     if (auto eval = stmt.as<EvaluateNode>()) {
+      // A scalar argument such as bias[r] in Duplicate or weight[r] in
+      // Axpy becomes a GetValue before the vector instruction on M300.
+      // OperationConfig only describes the pointer arguments. Include UB
+      // loads nested in expressions so V -> S and S -> later reuse are
+      // both ordered, including accesses through a physical alias.
+      if (platform_ == "M300") {
+        std::set<std::string> seen;
+        PostOrderVisit(eval->value, [&](const ObjectRef &node) {
+          const auto *load = node.as<BufferLoadNode>();
+          if (!load || GetPtrStorageScope(load->buffer->data) != "shared.ub")
+            return;
+          std::string name = load->buffer->data->name_hint;
+          if (seen.insert(name).second) {
+            accesses.push_back({name, false, "PIPE_S", "buffer_load",
+                                SyncGraph(), {}, GetPhysicalAddress(name), true});
+          }
+        });
+      }
       if (auto call = eval->value.as<CallNode>()) {
         if (call->op.same_as(builtin::call_extern())) {
           std::string func_name = Downcast<StringImm>(call->args[0])->value;

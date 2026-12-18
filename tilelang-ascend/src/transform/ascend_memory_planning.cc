@@ -52,6 +52,8 @@ static constexpr const char *kAscendMemoryPlanning =
 TVM_REGISTER_PASS_CONFIG_OPTION(kAscendMemoryPlanning, Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_strategy", String);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_path_steps", Integer);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_budget", Integer);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_loop_reuse", Bool);
 
 static size_t AlignUp(size_t value, size_t alignment) {
   return ((value + alignment - 1) / alignment) * alignment;
@@ -89,13 +91,21 @@ public:
            ub_strategy == "inplace" || ub_strategy == "search")
         << "Unknown tl.ascend_ub_strategy: " << ub_strategy;
     bool auto_sync = ctx->GetConfig<Bool>("tl.ascend_auto_sync", Bool(false)).value();
+    bool loop_reuse = ctx->GetConfig<Bool>("tl.ascend_ub_loop_reuse", Bool(false)).value();
     int64_t path_steps =
         ctx->GetConfig<Integer>("tl.ascend_ub_path_steps", Integer(0)).value()->value;
     ICHECK(path_steps >= 0 && path_steps <= 262144 &&
            (path_steps == 0 || ub_strategy == "search"))
         << "tl.ascend_ub_path_steps requires search and a budget in [0, 262144]";
+    const int64_t budget =
+        ctx->GetConfig<Integer>("tl.ascend_ub_budget", Integer(0)).value()->value;
+    ICHECK(budget == 0 || (!ub_strategy.empty() && budget > 0 && budget % 32 == 0 &&
+                           budget <= ASCEND_SHARED_MEM_SIZE))
+        << "tl.ascend_ub_budget requires an explicit UB strategy and a positive "
+           "32-byte multiple no larger than " << ASCEND_SHARED_MEM_SIZE;
     AscendMemoryPlanner planner(f, external_address_map, external_shape_map,
-                                auto_ascend_memory_planning, ub_strategy, auto_sync, path_steps);
+                                auto_ascend_memory_planning, ub_strategy, auto_sync, path_steps,
+                                budget ? budget : ASCEND_SHARED_MEM_SIZE, loop_reuse);
     // An explicit zero distinguishes a UB-free kernel from the legacy path.
     if (!ub_strategy.empty()) {
       fn_attr->dict.Set("tl.ascend_ub_bytes", Integer(planner.UBBytes()));
@@ -128,11 +138,14 @@ private:
     explicit AscendMemoryPlanner(const PrimFunc &func,
                                  Map<Var, PrimExpr> external_address_map,
                                  Map<Var, Array<PrimExpr>> external_shape_map,
-                                 bool auto_plan, String ub_strategy, bool auto_sync, int path_steps)
+                                 bool auto_plan, String ub_strategy, bool auto_sync, int path_steps,
+                                 int ub_budget, bool loop_reuse)
         : memory_auto_plan(auto_plan), ub_strategy_(ub_strategy), auto_sync_(auto_sync),
           path_steps_(path_steps) {
-      allow_inplace_ = ub_strategy_ == "inplace" &&
-                       func->GetAttr<String>("npu_platform").value_or(String("")) == "M300";
+      bool m300 = func->GetAttr<String>("npu_platform").value_or(String("")) == "M300";
+      allow_inplace_ = ub_strategy_ == "inplace" && m300;
+      allow_loop_reuse_ = loop_reuse && auto_sync && m300 && !ub_strategy_.empty();
+      retry_ub_ties_ = m300 && auto_plan && ub_strategy_.empty();
       // Preserve layouts needed by CalculateBufferSize.
       // PTO 4D shapes are [physical_M, physical_N, valid_M, valid_N].
       external_shape_map_ = external_shape_map;
@@ -140,7 +153,7 @@ private:
                         {"wmma.matrix_a", ASCEND_WMMA_MATRIX_A_MEM_SIZE},
                         {"wmma.matrix_b", ASCEND_WMMA_MATRIX_B_MEM_SIZE},
                         {"wmma.accumulator", ASCEND_WMMA_ACCUMULATOR_MEM_SIZE},
-                        {"shared.ub", ASCEND_SHARED_MEM_SIZE}};
+                        {"shared.ub", ub_budget}};
 
       SetPreAllocBuffer(external_address_map);
       SetTmpBuffers(external_shape_map);
@@ -190,12 +203,17 @@ private:
 
     // Track a buffer touch for NPU shared memory.
     void TrackBufferTouch(const VarNode *buf) {
+      if (auto view = ub_views_.find(buf); view != ub_views_.end())
+        buf = view->second;
       auto it = alloc_info_.find(buf);
       if (it != alloc_info_.end() && it->second.alloc) {
         if (!ub_strategy_.empty() && buffer_scopes_.count(buf) &&
             buffer_scopes_.at(buf) == "shared.ub") {
           auto &use = ub_lifetimes_.try_emplace(buf, UBUse{ub_phase_, ub_phase_}).first->second;
           use.end = ub_phase_;
+          // Only the first access in an iteration can kill a carried value.
+          if (in_flat_loop_)
+            loop_first_write_.try_emplace(buf, buf == loop_overwrite_);
           // A subsequent access disqualifies the proposed last read.
           if (allow_inplace_)
             ub_successor_.erase(buf);
@@ -258,9 +276,10 @@ private:
       }
     }
 
-    // Accept only the FP32 count forms used in M300 kernels. Partial slices,
-    // strided variants, repeated operands and fixed addresses are excluded.
-    const VarNode *FullUBOperand(const PrimExpr &expr, int64_t count, int mask) const {
+    // Check both the logical element count and the physical extent. The
+    // in-place rules require FP32. Loop overwrites can also be narrow casts.
+    const VarNode *FullUBOperand(const PrimExpr &expr, int64_t count, int mask,
+                                 bool fp32 = true) const {
       const auto *ptr = expr.as<CallNode>();
       if (!ptr || !ptr->op.same_as(builtin::tvm_access_ptr()) || ptr->args.size() != 5)
         return nullptr;
@@ -268,15 +287,44 @@ private:
       const auto *extent = ptr->args[3].as<IntImmNode>();
       const auto *access = ptr->args[4].as<IntImmNode>();
       if (!buf || !extent || !access || extent->value != count || access->value != mask ||
-          !is_zero(ptr->args[2]) || ptr->args[0].dtype() != DataType::Float(32) ||
+          !is_zero(ptr->args[2]) ||
           !buffer_scopes_.count(buf) || buffer_scopes_.at(buf) != "shared.ub" ||
-          pre_alloc_buffer_.count(buf->name_hint))
+          pre_alloc_buffer_.count(buf->name_hint) || ub_views_.count(buf))
         return nullptr;
       const auto *alloc = alloc_info_.at(buf).alloc;
-      if (alloc->dtype != DataType::Float(32) || alloc->ConstantAllocationSize() != count ||
-          buffer_sizes_.at(buf) != static_cast<size_t>(count) * 4)
+      DataType dtype = alloc->dtype;
+      if (dtype != ptr->args[0].dtype() ||
+          (dtype != DataType::Float(32) &&
+           (fp32 || (dtype != DataType::Float(16) && dtype != DataType::Int(8)))) ||
+          alloc->ConstantAllocationSize() != count ||
+          buffer_sizes_.at(buf) != static_cast<size_t>(count) * dtype.bytes())
         return nullptr;
       return buf;
+    }
+
+    // A write bit alone is insufficient: a strided or masked instruction
+    // can preserve part of the previous iteration. Accept dense count forms
+    // whose destination does not also appear among their inputs.
+    const VarNode *LoopOverwrite(const CallNode *call) const {
+      size_t dst_index = 0;
+      if (call->op.same_as(ascend_clamp()) && call->args.size() == 6)
+        dst_index = 1;
+      else if (!(call->op.same_as(ascend_round()) && call->args.size() == 3) &&
+               !(call->args.size() == 4 &&
+                 (call->op.same_as(ascend_cast()) || call->op.same_as(ascend_mul()) ||
+                  call->op.same_as(ascend_add()) || call->op.same_as(ascend_div()))))
+        return nullptr;
+      const auto *count = call->args.back().as<IntImmNode>();
+      if (!count || count->value <= 0)
+        return nullptr;
+      const auto *dst = FullUBOperand(call->args[dst_index], count->value, 2, false);
+      if (!dst)
+        return nullptr;
+      for (size_t i = 0; i < call->args.size(); ++i) {
+        if (i != dst_index && UsesVar(call->args[i], [dst](const VarNode *v) { return v == dst; }))
+          return nullptr;
+      }
+      return dst;
     }
 
     using UBPair = std::pair<const VarNode *, const VarNode *>;
@@ -299,10 +347,49 @@ private:
       return {lhs, dst};
     }
 
+    // ReinterpretCast returns a view, not a copy. Resolve chained views to
+    // their original allocation so later reads keep the storage alive and
+    // automatic synchronization sees the same address for every view.
+    void BindUBView(const CallNode *call) {
+      ICHECK_EQ(call->args.size(), 3U) << "Malformed UB reinterpretcast";
+      auto operand = [&](size_t i) {
+        const auto *ptr = call->args[i].as<CallNode>();
+        ICHECK(ptr && ptr->op.same_as(builtin::tvm_access_ptr()) && ptr->args.size() == 5 &&
+               is_zero(ptr->args[2])) << "Expected a base UB pointer for reinterpretcast";
+        const auto *var = ptr->args[1].as<VarNode>();
+        ICHECK(var && buffer_scopes_.count(var) && buffer_scopes_.at(var) == "shared.ub")
+            << "Expected an allocated UB buffer for reinterpretcast";
+        return var;
+      };
+      const auto *dst = operand(0);
+      const auto *src = operand(1);
+      const auto *root = ub_views_.count(src) ? ub_views_.at(src) : src;
+      // Unrolling can repeat the same binding. Changing its backing
+      // allocation would require tracking multiple disjoint live ranges.
+      bool same_view = ub_views_.count(dst) && ub_views_.at(dst) == root;
+      ICHECK(dst != src && (same_view || (!ub_views_.count(dst) && !ub_lifetimes_.count(dst) &&
+                                         !first_use_.count(dst))) &&
+             !pre_alloc_buffer_.count(dst->name_hint))
+          << "UB reinterpretcast needs a fresh view without a fixed address";
+      // Padding to 32 bytes must not enlarge the logical tensor available
+      // to ReinterpretCast, even when both aligned allocations are equal.
+      auto bits = [&](const VarNode *var) {
+        auto alloc = alloc_info_.at(var).alloc;
+        return alloc->ConstantAllocationSize() * alloc->dtype.bits() * alloc->dtype.lanes();
+      };
+      ICHECK(bits(dst) <= bits(src) && buffer_sizes_.at(dst) <= buffer_sizes_.at(src))
+          << "UB reinterpretcast view exceeds its source";
+      ub_views_[dst] = root;
+    }
+
     void VisitStmt_(const EvaluateNode *op) final {
       const auto *call = op->value.as<CallNode>();
+      if (call && call->op.same_as(ascend_reinterpretcast()))
+        BindUBView(call);
       UBPair candidate{};
-      if (allow_inplace_ && !ub_control_depth_)
+      if (in_flat_loop_)
+        loop_overwrite_ = LoopOverwrite(call);
+      if (allow_inplace_ && !ub_control_depth_ && !in_flat_loop_)
         candidate = InplaceCandidate(call);
       scope_.push_back(StmtEntry());
       StmtExprVisitor::VisitStmt_(op);
@@ -371,9 +458,45 @@ private:
 
     void VisitStmt_(const AttrStmtNode *op) final { VisitNewScope(op); }
     void VisitStmt_(const IfThenElseNode *op) final { VisitNewScope(op, true); }
+
+    bool IsFlatLoop(const ForNode *op) const {
+      const auto *extent = op->extent.as<IntImmNode>();
+      const auto *body = op->body.as<SeqStmtNode>();
+      if (!allow_loop_reuse_ || ub_control_depth_ || !ub_views_.empty() ||
+          op->kind != ForKind::kSerial || !op->min.as<IntImmNode>() ||
+          !extent || extent->value <= 0 || !body || body->seq.empty())
+        return false;
+      for (const Stmt &stmt : body->seq) {
+        const auto *eval = stmt.as<EvaluateNode>();
+        const auto *call = eval ? eval->value.as<CallNode>() : nullptr;
+        if (!call || call->op.same_as(ascend_reinterpretcast()))
+          return false;
+      }
+      return true;
+    }
+
     void VisitStmt_(const ForNode *op) final {
       scope_level_++;
-      VisitNewScope(op, true);
+      if (IsFlatLoop(op)) {
+        // AscendSyncInsert handles physical overlaps across the back edge.
+        // A temporary fully defined before any read has the same live range
+        // on every iteration. Pin all other operands over the whole loop.
+        const int64_t begin = ub_phase_;
+        in_flat_loop_ = true;
+        VisitNewScope(op);
+        in_flat_loop_ = false;
+        loop_overwrite_ = nullptr;
+        for (const auto &[buf, overwritten] : loop_first_write_) {
+          if (!overwritten) {
+            auto &use = ub_lifetimes_.at(buf);
+            use.start = std::min(use.start, begin);
+            use.end = ub_phase_ - 1;
+          }
+        }
+        loop_first_write_.clear();
+      } else {
+        VisitNewScope(op, true);
+      }
       scope_level_--;
     }
     void VisitStmt_(const WhileNode *op) final { VisitNewScope(op, true); }
@@ -412,8 +535,11 @@ private:
 
       std::unordered_map<std::string, std::vector<const VarNode *>>
           scope_groups;
-      for (const auto &kv : buffer_scopes_) {
-        scope_groups[kv.second].push_back(kv.first);
+      // Preserve declaration order for simultaneous first uses. Iterating
+      // buffer_scopes_ here made even feasibility depend on Var addresses.
+      for (const VarNode *buffer : origin_buffer) {
+        if (!ub_views_.count(buffer))
+          scope_groups[buffer_scopes_.at(buffer)].push_back(buffer);
       }
 
       DLOG(DEBUG) << "Memory planning by scope groups:";
@@ -430,6 +556,8 @@ private:
         else
           PlanMemoryForScopeLinear(scope_kv.first, scope_kv.second);
       }
+      for (const auto &view : ub_views_)
+        address_map_[view.first] = address_map_.at(view.second);
     }
 
     void LivenessAnalysis() {
@@ -671,14 +799,31 @@ private:
         }
       }
 
-      std::sort(intervals.begin(), intervals.end(),
-                [](const LiveInterval &a, const LiveInterval &b) {
-                  return a.start < b.start;
-                });
+      std::stable_sort(intervals.begin(), intervals.end(),
+                       [](const LiveInterval &a, const LiveInterval &b) {
+                         return a.start < b.start;
+                       });
 
-      LinearScanAllocator allocator(memory_limits_[scope],
-                                    pre_alloc_scope_buffer);
-      auto allocations = allocator.allocate(intervals);
+      // Keep every successful declaration-order layout. When a group of
+      // simultaneous first uses strands a hole, one alternative is to put
+      // smaller buffers first, leaving a larger block adjacent to the tail.
+      // Do not retry fixed placements or change the order of distinct starts.
+      auto smaller_first = [](const LiveInterval &a, const LiveInterval &b) {
+        return a.start == b.start ? a.size < b.size : a.start < b.start;
+      };
+      bool retry = retry_ub_ties_ && scope == "shared.ub" &&
+                   pre_alloc_scope_buffer.empty() &&
+                   !std::is_sorted(intervals.begin(), intervals.end(), smaller_first);
+      auto run = [&](bool may_retry) {
+        LinearScanAllocator allocator(memory_limits_[scope],
+                                      pre_alloc_scope_buffer);
+        return allocator.allocate(intervals, may_retry);
+      };
+      auto allocations = run(retry);
+      if (retry && allocations.empty()) {
+        std::stable_sort(intervals.begin(), intervals.end(), smaller_first);
+        allocations = run(false);
+      }
 
       for (const auto &alloc : allocations) {
         address_map_[alloc.buffer] = alloc.offset;
@@ -747,7 +892,7 @@ private:
         for (const VarNode *buffer : origin_buffer) {
           if (std::find(tmp_buffers.begin(), tmp_buffers.end(), buffer) !=
                   tmp_buffers.end() &&
-              !address_map_.count(buffer)) {
+              !address_map_.count(buffer) && !ub_views_.count(buffer)) {
             alloc_buffer(buffer, max_offset,
                          "Linear tmp memory allocation failed!");
           }
@@ -861,7 +1006,7 @@ private:
         merged.insert(pair.second);
       // Preserve declaration order to break ties deterministically.
       for (const VarNode *buf : origin_buffer) {
-        if (buffer_scopes_.at(buf) != "shared.ub" || merged.count(buf))
+        if (buffer_scopes_.at(buf) != "shared.ub" || merged.count(buf) || ub_views_.count(buf))
           continue;
         size_t size = buffer_sizes_.at(buf);
         auto fixed = pre_alloc_buffer_.find(buf->name_hint);
@@ -992,16 +1137,14 @@ private:
           : memory_limit_(memory_limit), next_new_offset_(0),
             pre_alloc_buffer_(pre_alloc_buffer) {}
 
-      std::vector<Allocation> allocate(std::vector<LiveInterval> &intervals) {
+      std::vector<Allocation> allocate(std::vector<LiveInterval> &intervals,
+                                       bool may_retry) {
         std::vector<Allocation> allocations;
 
+        // PlanMemoryForScope has already sorted the intervals. Reordering
+        // them here would also invalidate the buffer-to-interval mapping.
         for (auto &interval : intervals)
           buffer_map_[interval.buffer] = &interval;
-
-        std::sort(intervals.begin(), intervals.end(),
-                  [](const LiveInterval &a, const LiveInterval &b) {
-                    return a.start < b.start;
-                  });
 
         auto end_time_compare = [](const LiveInterval &a,
                                    const LiveInterval &b) {
@@ -1083,6 +1226,8 @@ private:
               if (allocated_offset != static_cast<size_t>(-1)) {
                 is_reused = true;
                 DLOG(DEBUG) << "REUSED memory at offset: " << allocated_offset;
+              } else if (may_retry) {
+                return {};
               } else {
                 LOG(FATAL) << "Memory allocation failed for: "
                            << interval.buffer->name_hint
@@ -1369,6 +1514,12 @@ private:
     int path_steps_;
     int path_iterations_{0};
     bool allow_inplace_{false};
+    bool allow_loop_reuse_{false};
+    bool retry_ub_ties_{false};
+    bool in_flat_loop_{false};
+    const VarNode *loop_overwrite_{nullptr};
+    std::unordered_map<const VarNode *, bool> loop_first_write_;
+    std::unordered_map<const VarNode *, const VarNode *> ub_views_;
     std::unordered_map<const VarNode *, const VarNode *> ub_successor_;
     int ub_control_depth_{0};
     int64_t ub_phase_{0};

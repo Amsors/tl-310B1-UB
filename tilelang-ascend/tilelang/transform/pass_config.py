@@ -55,6 +55,17 @@ class PassConfigKey(str, Enum):
     """Optional critical path search after 'search' fails. Disabled at 0 (default).
     Allows up to 262144 iterations for at most 64 UB tiles without fixed offsets."""
 
+    TL_ASCEND_UB_BUDGET = "tl.ascend_ub_budget"
+    """Optional UB span limit in bytes, including alignment and fixed addresses.
+    Zero keeps the compiler limit. A positive value requires an explicit UB
+    strategy, 32-byte alignment and cannot increase the platform budget.
+    This limit participates in placement, including retries and path search."""
+
+    TL_ASCEND_UB_LOOP_REUSE = "tl.ascend_ub_loop_reuse"
+    """Use per-iteration lifetimes for fully overwritten temporary buffers
+    in flat, positive constant-trip serial loops. Requires an explicit UB
+    strategy and auto sync on M300. Disabled by default."""
+
     TL_ASCEND_AUTO_CV_COMBINE = "tl.ascend_auto_cv_combine"
     """Enable/disable TileLang CombineCV pass. Default: True.
 

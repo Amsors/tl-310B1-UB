@@ -26,9 +26,10 @@ def _barrier(pipe="ALL"):
 
 
 def _plan(
-    tiles, statements, strategy="compact", *, sync=False, fixed=None, platform="M300", path_steps=0
+    tiles, statements, strategy="compact", *, sync=False, fixed=None, platform="M300",
+    path_steps=0, budget=0, loop_reuse=False
 ):
-    body = tir.SeqStmt(statements)
+    body = tir.SeqStmt(statements) if len(statements) != 1 else statements[0]
     for buf in reversed(tiles):
         body = tir.Allocate(buf.data, buf.dtype, buf.shape, tir.const(True, "bool"), body)
     func = tir.PrimFunc([], body).with_attr("npu_platform", platform)
@@ -37,6 +38,10 @@ def _plan(
     config = {"tl.ascend_ub_strategy": strategy, "tl.ascend_auto_sync": sync}
     if path_steps:
         config["tl.ascend_ub_path_steps"] = path_steps
+    if budget:
+        config["tl.ascend_ub_budget"] = budget
+    if loop_reuse:
+        config["tl.ascend_ub_loop_reuse"] = True
     with tvm.transform.PassContext(config=config):
         mod = tilelang.transform.AscendMemoryPlanning()(tvm.IRModule({"main": func}))
     attrs = mod["main"].attrs
@@ -69,12 +74,89 @@ def test_conditional_or_loop_barrier_cannot_release_a_tile():
     assert _plan([a, b], [_access(a), loop], sync=True)[1] == 128
 
 
+def test_legacy_auto_ties_follow_declarations_even_after_serialization():
+    # One first use, more ties than the insertion-sort threshold. Hash-table
+    # order and an unstable second sort both used to change these offsets.
+    tiles = _tiles(*([32] * 24))
+    body = _access(*reversed(tiles))
+    for buf in reversed(tiles):
+        body = tir.Allocate(buf.data, buf.dtype, buf.shape, tir.const(True, "bool"), body)
+    func = tir.PrimFunc([], body).with_attr("npu_platform", "M300")
+    source = tvm.ir.save_json(tvm.IRModule({"main": func}))
+    config = {"tl.ascend_ub_strategy": "", "tl.ascend_memory_planning": True}
+    with tvm.transform.PassContext(config=config):
+        for _ in range(4):
+            module = tvm.ir.load_json(source)
+            result = tilelang.transform.AscendMemoryPlanning()(module)
+            addresses = result["main"].attrs["address_map"]
+            assert {v.name: int(off) for v, off in addresses.items()} == {
+                f"tile{i}": i * 32 for i in range(len(tiles))
+            }
+
+
+@pytest.mark.parametrize("size,expected", [
+    (8192, [0, 98304, 163840]),
+    (110592, [65536, 0, 65536]),
+    (131072, None),
+])
+def test_auto_retries_smaller_tied_buffer_first_only_after_overflow(size, expected):
+    # The first allocation dies at statement 0. Releasing it at the top of
+    # the arena lets the third allocation span the hole and remaining tail.
+    a, b, c = tiles = _tiles(98304, 65536, size)
+    body = tir.SeqStmt([_access(a, b), _access(b, c)])
+    for buf in reversed(tiles):
+        body = tir.Allocate(buf.data, buf.dtype, buf.shape, tir.const(True, "bool"), body)
+    func = tir.PrimFunc([], body).with_attr("npu_platform", "M300")
+    config = {"tl.ascend_ub_strategy": "", "tl.ascend_memory_planning": True}
+    with tvm.transform.PassContext(config=config):
+        module = tvm.IRModule({"main": func})
+        allocate = tilelang.transform.AscendMemoryPlanning()
+        if expected is None:
+            with pytest.raises(tvm.error.TVMError, match="Memory allocation failed"):
+                allocate(module)
+        else:
+            addresses = allocate(module)["main"].attrs["address_map"]
+            assert [int(addresses[buf.data]) for buf in tiles] == expected
+
+
 def test_pointer_alias_keeps_a_tile_alive_across_barrier():
     a, b = _tiles(64, 64)
     alias = tir.Var("view", "handle")
     use = tir.Evaluate(tir.call_extern("handle", "read_alias", alias))
     body = tir.LetStmt(alias, a.access_ptr("r"), tir.SeqStmt([_barrier(), _access(b), use]))
     assert _plan([a, b], [_access(a), body], sync=True)[1] == 128
+
+
+def test_reuse_requires_an_unconditional_dense_first_write_on_each_iteration():
+    a, b, x, y = tiles = [
+        tir.decl_buffer((64,), "float32", name=name, scope="shared.ub")
+        for name in ("a", "b", "x", "y")
+    ]
+
+    def mul(dst, lhs=a, count=64):
+        return tir.Evaluate(tir.call_intrin(
+            "handle", tvm.ir.Op.get("tl.ascend_mul"),
+            dst.access_ptr("w"), lhs.access_ptr("r"), b.access_ptr("r"), count,
+        ))
+
+    def run(body, *, trip=4, sync=True, enabled=True, platform="M300", prefix=(), suffix=()):
+        loop = tir.For(tir.Var("i", "int32"), 0, trip, tir.ForKind.SERIAL, tir.SeqStmt(body))
+        return _plan(tiles, [*prefix, loop, *suffix], sync=sync, loop_reuse=enabled,
+                     platform=platform)
+
+    seq = [mul(x), _access(x), mul(y), _access(y)]
+    offsets, peak, bound = run(seq)
+    assert offsets[2] == offsets[3] and peak == bound == 768
+    for kwargs in (dict(trip=0), dict(trip=tir.Var("n", "int32")), dict(enabled=False),
+                   dict(sync=False), dict(platform="A3"), dict(suffix=[_access(x)])):
+        assert run(seq, **kwargs)[1] == 1024
+    for body in (
+        [_access(y), *seq],
+        [*seq[:2], mul(y, y), _access(y)],
+        [mul(x, count=32), *seq[1:]],
+        [*seq[:2], tir.IfThenElse(tir.const(True, "bool"), mul(y), None), _access(y)],
+    ):
+        assert run(body)[1] == 1024
 
 
 def test_ub_free_function_has_explicit_zero_span():
@@ -130,6 +212,67 @@ def test_oversized_live_set_is_rejected():
     a, b = _tiles(98304, 98304)
     with pytest.raises(tvm.error.TVMError, match="lower bound 196608"):
         _plan([a, b], [_access(a), _access(b)])
+
+
+def test_optional_ub_budget_participates_in_placement():
+    # Without the cap none of the three ordinary greedy orders overflows.
+    a, b, c, d = tiles = _tiles(160, 160, 96, 128)
+    seq = [_access(t) for t in (d, a, a, c, d, b, b, c)]
+    assert _plan(tiles, seq, sync=True)[1:] == (384, 288)
+    assert _plan(tiles, seq, sync=True, budget=288)[1:] == (288, 288)
+    with pytest.raises(tvm.error.TVMError, match="lower bound 288, limit 256"):
+        _plan(tiles, seq, "search", sync=True, budget=256)
+    with pytest.raises(tvm.error.TVMError, match="Invalid fixed UB address"):
+        _plan(tiles, seq, sync=True, budget=288, fixed={0: 160})
+
+
+def test_invalid_ub_budget_is_never_ignored():
+    a, b = tiles = _tiles(32, 64)
+    for strategy, budget in (("", 96), ("search", -32), ("compact", 97), ("inplace", 196384)):
+        with pytest.raises(tvm.error.TVMError, match="tl.ascend_ub_budget"):
+            _plan(tiles, [_access(a), _access(b)], strategy, budget=budget)
+
+
+@pytest.mark.parametrize("strategy", ["reuse", "compact", "search", "inplace"])
+@pytest.mark.parametrize("sync", [True, False])
+def test_reinterpret_views_keep_their_backing_storage_live(strategy, sync):
+    src, view, view2, temp, later = tiles = _tiles(256, 256, 256, 256, 256)
+    seq = [
+        _access(src),
+        tir.Evaluate(T.reinterpretcast(view, src, "uint8_t")),
+        tir.Evaluate(T.reinterpretcast(view2, view, "uint8_t")),
+        _access(temp), _access(view2), _access(later),
+    ]
+    if not sync:
+        seq = [s for op in seq for s in (op, _barrier())]
+    offsets, peak, live = _plan(tiles, seq, strategy, sync=sync)
+    assert offsets[0] == offsets[1] == offsets[2] != offsets[3]
+    assert peak == live == 512
+    with pytest.raises(tvm.error.TVMError, match="lower bound 512"):
+        _plan(tiles, seq, strategy, sync=sync, budget=480)
+
+
+@pytest.mark.parametrize("sizes", [(128, 256), (16, 17)])
+def test_reinterpret_checks_view_bounds_and_ownership(sizes):
+    src, dst = tiles = _tiles(*sizes)
+    cast = tir.Evaluate(T.reinterpretcast(dst, src, "uint8_t"))
+    with pytest.raises(tvm.error.TVMError, match="view exceeds"):
+        _plan(tiles, [cast, _access(dst)])
+    with pytest.raises(tvm.error.TVMError, match="fresh view"):
+        _plan(tiles, [_access(dst), cast])
+
+
+def test_reinterpret_repeated_bindings_must_alias_the_same_allocation():
+    src, dst, temp = tiles = _tiles(256, 256, 256)
+    cast = tir.Evaluate(T.reinterpretcast(dst, src, "uint8_t"))
+    other = tir.Evaluate(T.reinterpretcast(dst, temp, "uint8_t"))
+    seq = [cast, _access(temp), cast, _access(dst)]
+    offsets, peak, live = _plan(tiles, seq, sync=True)
+    assert offsets[0] == offsets[1] != offsets[2] and peak == live == 512
+    with pytest.raises(tvm.error.TVMError, match="fresh view"):
+        _plan(tiles, [cast, other])
+    with pytest.raises(tvm.error.TVMError, match="fresh view"):
+        _plan(tiles, seq, fixed={1: 0})
 
 
 def test_interference_order_beats_both_start_and_size_order():
