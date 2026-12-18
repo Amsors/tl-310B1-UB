@@ -38,6 +38,12 @@ UB（Unified Buffer）是向量计算使用的片上缓冲区。规划器要决�
 
 [复跑脚本](experiments/scripts/run_round2.sh)可以生成交互式地址对照页。另有[循环生存期与规划器对照](experiments/ROUND2.md#仓库示例与规划器)，覆盖实际算例的容量限制、相同输入的分配稳定性和设备同步。
 
+## 课程选题调研
+
+[TileLang 主线调研](experiments/research/tilelang-main-66134e0e.md)比较 GPU 和 Ascend 950 的存储规划。[310B1 选题报告](experiments/research/README.md)考察如何用到达定义分析拆分同一 UB 临时变量中的独立值，复用已有地址规划器。
+
+融合量化的[32 组主机端对照](experiments/research/quant.csv)中，手工拆分使静态规划通过数从 19 增至 20。固定输入 16×1920、分块 16×960，原有规划下界为 206368 字节，拆分后实际布局为 194848 字节，满足 196352 字节预算。自动改写和新形状的设备验证仍待完成。可用 `python experiments/scripts/audit_ub_split.py` 离线核对随附数据。
+
 ## 编译器入口
 
 - [`AscendMemoryPlanning`](tilelang-ascend/src/transform/ascend_memory_planning.cc) 负责分配片上缓冲地址。原有自动规划已修正同一时刻首次使用的缓冲区排序。可用 `tl.ascend_ub_strategy` 选择优先复用、紧凑装箱、限次搜索或受限原地合并，详见 [UB 实验记录](experiments/README.md)。

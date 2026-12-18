@@ -1,0 +1,125 @@
+{
+  "qwen": {
+    "delta_output_sync": {
+      "buffers": {
+        "half_ub": [
+          512,
+          256
+        ],
+        "data": [
+          0,
+          512
+        ],
+        "gate": [
+          1824,
+          512
+        ],
+        "scale": [
+          768,
+          512
+        ],
+        "rms": [
+          1792,
+          32
+        ],
+        "scratch": [
+          1280,
+          512
+        ]
+      },
+      "peak": 2336,
+      "requested": 2336,
+      "source_sha256": "80ef01e9ee6b59db140d1eb6d310474f56525b0eb291bdba13b7492ffecc1340",
+      "status": "fits",
+      "live": 2336
+    },
+    "delta_split_sync": {
+      "buffers": {
+        "rms": [
+          1792,
+          32
+        ],
+        "gate": [
+          1280,
+          512
+        ],
+        "square": [
+          1280,
+          512
+        ],
+        "half_ub": [
+          512,
+          256
+        ],
+        "data": [
+          0,
+          512
+        ],
+        "scale": [
+          768,
+          512
+        ],
+        "scratch": [
+          768,
+          512
+        ]
+      },
+      "peak": 1824,
+      "requested": 1824,
+      "source_sha256": "80f68ab8e518c6ce8c08dfa989c26f9c01aab57167362b5357288a83ee7d015f",
+      "status": "fits",
+      "live": 1824
+    }
+  },
+  "scan": {
+    "compact": {
+      "fits": 214,
+      "capacity": 33,
+      "error": 1
+    },
+    "search": {
+      "fits": 214,
+      "capacity": 33,
+      "error": 1
+    },
+    "loop": {
+      "fits": 220,
+      "capacity": 27,
+      "error": 1
+    },
+    "loop_rejected_by_family": {
+      "quant_norm": 25,
+      "lstm": 2,
+      "flash": 1
+    }
+  },
+  "trace": {
+    "total": 2048,
+    "loops": 4132,
+    "conflicts": 127282,
+    "conservative_bound_gt_trace": 1639,
+    "span_gt_conservative_bound": 2,
+    "one_iteration_exact": 718,
+    "two_iterations_exact": 2048
+  },
+  "quant": {
+    "total": 32,
+    "old_fit": 19,
+    "new_fit": 20,
+    "paired_fit": 19,
+    "paired_smaller": 19,
+    "rescued": [
+      [
+        16,
+        1920,
+        960,
+        206368,
+        194848
+      ]
+    ],
+    "lost": [],
+    "median_paired_reduction_pct": 5.5730635262896016,
+    "min_pct": 5.393258426966296,
+    "max_pct": 6.549707602339183
+  }
+}
