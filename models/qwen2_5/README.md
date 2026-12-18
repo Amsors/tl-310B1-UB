@@ -32,6 +32,18 @@ python -u models/qwen2_5/run_qwen.py "$qwen_cache/weights" --check
 FP32 参考路径的逐步贪心 token ID，并报告所有生成步中 logits 的最大绝对误差。
 初次运行需要 JIT 编译，后续运行可以复用磁盘缓存。
 
+要让编译器按 UB 预算选择词表归约的分块，运行下例。
+
+```bash
+TL_ASCEND_UB_STRATEGY=inplace TILELANG_CACHE_DIR="$(mktemp -d)" \
+    python -u models/qwen2_5/run_qwen.py "$qwen_cache/weights" \
+    --npu-embedding --npu-prefill-attention --vocab-ub-bytes 12608 --check
+```
+
+`--vocab-ub-bytes` 只限制最后一次词表归约，并开启 NPU 选词。预算以字节为单位，须为
+64～196352 之间的 32 的倍数。该模型有 1187 条候选记录，上例按 297、297、297、296 条依次读取。
+首阶段仍以 128 个词为一组。结果和边界检查见[第二轮实验](../../experiments/ROUND2.md)。
+
 脚本分别报告模型加载、CPU 预填充、NPU 准备、首 token 和后续解码耗时。
 首 token 和端到端生成耗时包含分词、预填充和本次命令的 NPU 准备，排除模型加载、
 `--check` 的 CPU 参考推理和终端输出。对比稳态解码时可看后续步骤的平均耗时。

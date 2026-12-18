@@ -156,7 +156,7 @@ bash experiments/scripts/run_qwen.sh qwen35 om "$out/om.jsonl" --om "$om_dir"
 
 ## 6. 复核首轮 UB 实验
 
-首轮以 `9aca783d` 为基线。准备好第 3 节的板端环境后，按[实验记录中的复跑命令](experiments/README.md#复跑)检查布局和算子。运行两代 Qwen 的对照还需要第 4 节的权重。
+首轮以 `75784a76` 为基线，统一提交身份前归档的编号为 `9aca783d`。准备好第 3 节的板端环境后，按[实验记录中的复跑命令](experiments/README.md#复跑)检查布局和算子。运行两代 Qwen 的对照还需要第 4 节的权重。
 
 已有首轮结果包时，可以只用 Python 3.11 和 `sha256sum` 离线复核。结果包单独保存，Git 忽略 `experiments/output/`。将 `ub-results.zip` 放在下方路径，从仓库根目录运行。命令会先校验压缩包和包内文件，再分别核对合成布局、关键路径搜索、板端算子和模型记录。
 
@@ -177,3 +177,18 @@ bash experiments/scripts/run_qwen.sh qwen35 om "$out/om.jsonl" --om "$om_dir"
 ```
 
 包内 `README.txt` 说明各批次的用途。`changes.patch` 对应首轮代码、测试及实验报告，在已包含这些提交的工作树中无需再次应用。离线复核检查已有记录，不会重新编译内核或测量硬件性能。
+
+## 7. 复核第二轮 UB 实验
+
+按[第二轮报告](experiments/ROUND2.md#复跑)准备 BERT-Tiny 和 ResNet-18 的权重及验证输入。先执行 `bash experiments/scripts/run_round2.sh experiments/output/try smoke` 验证双向注意力和规划器，再按需运行其余阶段。完整复跑还会用到第 4 节的两代 Qwen。只核对已归档的数据时，使用报告中的离线命令，不需要 CANN 或模型文件。
+
+第二轮结果包和首轮分开存放。已有 `ub-results.zip` 与配套的 `.sha256` 文件时，可在包含这两个文件的目录执行下列命令。核验器只用 Python 标准库，覆盖源码、地址、输出摘要、配对计时、共用权重的内核切换、编译库副本及排序修复前后的对照。请保留 Python 断言。
+
+```bash
+sha256sum -c ub-results.zip.sha256
+checked=$(mktemp -d)
+unzip -q ub-results.zip -d "$checked"
+python3 "$checked/verify.py"
+```
+
+浏览器直接打开解压目录中的 `ub-layout.html` 即可查看 BERT-Tiny、ResNet-18 和两代 Qwen 的 UB 布局。第二轮补丁基于 `d06aaf50`，具体用法在包内的 `README.txt`。

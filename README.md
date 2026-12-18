@@ -8,6 +8,7 @@
 | [`ascend310b/`](ascend310b/README.md) | 板端环境、独立算例、回归检查和适配排障记录 |
 | [`models/qwen3_5/`](models/qwen3_5/README.md) | Qwen3.5 的手工 UB 复用算子、TileLang 推理及 OM 构建入口 |
 | [`models/qwen2_5/`](models/qwen2_5/README.md) | Qwen2.5 推理回归和 Qwen3.5 使用的共享解码算子 |
+| [`models/ub_transfer/`](models/ub_transfer/README.md) | BERT-Tiny 双向编码器、ResNet-18 图像分类及共享分类头 |
 | [`experiments/`](experiments/README.md) | UB 策略、真机结果和复跑命令，以及 [CPU、TileLang 与 OM 的计时脚本](experiments/scripts/) |
 
 ## 构建与验证
@@ -18,14 +19,27 @@
 
 UB（Unified Buffer）是向量计算使用的片上缓冲区。规划器要决定每个临时张量放在哪里，以及哪段地址可以在不同时间重复使用。
 
-[实验记录与复跑命令](experiments/README.md)包括 20600 个合成布局的编译测试、27 组算例和两代 Qwen 的真机对照。实验选项默认关闭。
+[首轮记录](experiments/README.md)包括 20600 个合成布局的编译测试、27 组算例和两代 Qwen 的真机对照。实验选项默认关闭。
 
 - `search` 在编译预算内放下了 20490 个合成布局。额外启用[关键路径搜索](tilelang-ascend/src/transform/common/ascend_ub_path.h)后，剩余 110 个也找到了可行布局。测试集包含开发样本，不能据此保证任意程序都能找到解。
 - 向量加通过原地合并把每行 128 列时的分块上限从 127 行提高到 191 行。
 - Qwen3.5 配合缓存清零和词表选择分块，将默认请求的最大单核 UB 地址跨度从 65792 降至 17664 字节。若同时考虑请求时间，可参照[模型示例](models/qwen3_5/README.md#编译优化对照)试用四分块、32 行、八步预填充。
 
+[第二轮记录](experiments/ROUND2.md)把规划器应用到[双向编码器和卷积网络](models/ub_transfer)，并把[按预算选择分块](tilelang-ascend/tilelang/engine/ascend_ub.py)接入两代 Qwen。以下为真实请求中最大的单核 UB 地址跨度，单位是字节。延迟和输出精度单独测量。
+
+| 模型 | 原始线性布局 | 只改地址 | 再允许调整分块 |
+|---|---:|---:|---:|
+| BERT-Tiny | 20480 | 6144 | 5120 |
+| ResNet-18 | 110592 | 40960 | 1792 |
+| Qwen2.5-0.5B-Instruct | 38016 | 38016 | 12608 |
+| Qwen3.5-0.8B | 65792 | 65792 | 14400 |
+
+若同时考虑延迟，建议从[报告列出的四组配置](experiments/ROUND2.md#主要结果)开始。比如 ResNet-18 在 40960 字节内放宽部分批归一化分块，比相同峰值下固定 8 行快约 4%～5%。压到 1792 字节时，延迟增加约一半。仅调整内核布局的计时更容易受[加载实例](experiments/ROUND2.md#同一份编译文件多次加载)影响。
+
+[复跑脚本](experiments/scripts/run_round2.sh)可以生成交互式地址对照页。另有[循环生存期与规划器对照](experiments/ROUND2.md#仓库示例与规划器)，覆盖实际算例的容量限制、相同输入的分配稳定性和设备同步。
+
 ## 编译器入口
 
-- [`AscendMemoryPlanning`](tilelang-ascend/src/transform/ascend_memory_planning.cc) 负责分配片上缓冲地址。默认设置沿用原有规划。可用 `tl.ascend_ub_strategy` 选择优先复用、紧凑装箱、限次搜索或受限原地合并，详见 [UB 实验记录](experiments/README.md)。
+- [`AscendMemoryPlanning`](tilelang-ascend/src/transform/ascend_memory_planning.cc) 负责分配片上缓冲地址。原有自动规划已修正同一时刻首次使用的缓冲区排序。可用 `tl.ascend_ub_strategy` 选择优先复用、紧凑装箱、限次搜索或受限原地合并，详见 [UB 实验记录](experiments/README.md)。
 - [Ascend lowering 流水线](tilelang-ascend/tilelang/engine/phase.py)、[目标资源估算](tilelang-ascend/tilelang/carver/arch/ascend.py)和 [AscendC 代码生成](tilelang-ascend/src/target/codegen_ascend.cc)用于检查预算和地址映射的一致性。
 - [原有内存规划回归](tilelang-ascend/testing/python/language/test_ascend_memory_planning.py)和 [UB 策略测试](tilelang-ascend/testing/python/language/test_ascend_ub_strategy.py)覆盖循环、分支、同步、显式地址及原地合并。真实负载包含两代 Qwen 的注意力、归一化、门控和递归状态更新。

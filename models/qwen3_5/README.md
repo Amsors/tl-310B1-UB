@@ -72,4 +72,16 @@ TL_ASCEND_UB_STRATEGY=inplace TILELANG_CACHE_DIR="$(mktemp -d)" \
 八步预填充的递归核 UB 跨度从 17792 字节增加到 34432 字节。64 行更快，但要用 67712 字节。
 输入范围、容量口径和复跑步骤见 [UB 实验记录](../../experiments/README.md)。
 
+也可用 `--tile-ub-bytes` 给词表归约、缓存清零和 DeltaNet 递归核设定单核预算。
+编译器按各自的候选顺序选择第一组可行参数。此时保留 `--ub-chunks` 和 `--delta-rows`
+的默认值，可以独立调整 `--delta-block-steps`。其他核仍按原参数编译。
+
+```bash
+TL_ASCEND_UB_STRATEGY=inplace TILELANG_CACHE_DIR="$(mktemp -d)" \
+    python -u models/qwen3_5/tilelang_backend/run_qwen.py "$qwen3_cache/weights" \
+    --tile-ub-bytes 34816 --delta-block-steps 8 --check
+```
+
+此命令会打印命中的分块、UB 跨度和被拒绝的候选数。不同预算的结果见[第二轮实验](../../experiments/ROUND2.md)。
+
 OM 导出、构建和 CPU／TileLang／OM 统一计时命令见[板端复跑指南](../../REPRODUCE.md#5-qwen35-动态-jit-与离线-om-对照)。
