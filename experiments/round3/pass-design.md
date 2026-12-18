@@ -1,0 +1,57 @@
+# AscendUBLiveRangeSplit 设计
+
+在 M300 上把一个 UB 临时区的独立定义拆成可独立寻址的 TIR 对象。输入是未经手写拆分的算子。只改局部变量、分配及形状表，保持原来的数学运算、指令顺序、分块、循环次数和 GM 搬运。目标是缩短单个向量核所需的最大 UB 地址跨度。
+
+## 编译位置与开关
+
+[Phase 2](../../tilelang-ascend/tilelang/engine/phase.py) 已完成作用域推断、存储改写、展开、简化和条件外提。保留现有调用顺序。
+
+```python
+mod = tir.transform.HoistIfThenElse()(mod)
+mod = tilelang.transform.AscendMemoryPlanning()(mod)
+mod = tilelang.transform.AscendSyncInsert(target, platform)(mod)
+mod = tilelang.transform.AscendSyncInsertVS(target, platform)(mod)
+```
+
+将 [AscendUBLiveRangeSplit](../../tilelang-ascend/src/transform/common/ascend_ub_split.h) 作为 [AscendMemoryPlanning::Substitute](../../tilelang-ascend/src/transform/ascend_memory_planning.cc) 内部的候选变换。这样可以直接使用原规划器得到的真实物理大小，在同一次 pass 里比较两份方案，避免对外暴露未验证的候选 IR。Python 用已有的 `AscendMemoryPlanning()` 包装和 [PassConfigKey](../../tilelang-ascend/tilelang/transform/pass_config.py)，显式设置以下配置。
+
+```python
+pass_configs = {
+    "tl.ascend_auto_sync": True,
+    "tl.ascend_ub_strategy": "compact",
+    "tl.ascend_ub_live_range_split": True,
+}
+```
+
+默认关闭。只处理 M300 的 AscendC 路径及其 `auto` 模型。固定地址、手动同步、其他规划策略和其他目标保留原流程。不会自动开启同步。手写的全流水屏障仍按原有次序保留。
+
+## 中间表示和数据流
+
+简化示例中的每个变量都是一块完整的静态 FP32 UB。第一个乘法和第二个带立即数的乘法都完整覆盖目的区。指数操作需要旧值，输入和输出使用同一份存储。
+
+```text
+输入                                   候选
+Allocate scratch[128]                  Allocate scratch[128], scratch_ubv1[128]
+Mul(scratch, data, data)               Mul(scratch, data, data)
+WholeReduceSum(rms, scratch)           WholeReduceSum(rms, scratch)
+Muls(scratch, gate, -1)                Muls(scratch_ubv1, gate, -1)
+Exp(scratch, scratch)                  Exp(scratch_ubv1, scratch_ubv1)
+Div(gate, gate, scratch)               Div(gate, gate, scratch_ubv1)
+```
+
+1. `Rewrite` 识别入口处无条件静态分配，收集候选变量，检查扁平化后的物理形状和有效形状。只接受已识别的语句结构。固定地址和未经证明的控制流会跳过整个函数。
+2. `AnalyzeCall` 只信任已知连续向量指令的计数形式。复用 `FullUBOperand` 检查作用域、类型、掩码、零偏移、元素数与实际分配字节数。仅有写权限不代表整块写。归约只允许跟踪源。拷贝所涉及的对象、局部覆盖和无法分析的标量读取排除出候选集合。
+3. `Record` 按执行顺序建立定义与使用的分量。对缓冲区 b，整块写且不读 b 时，清除原到达定义并建立新定义。读取或读改写沿用当前分量。若第一条访问需要旧值，放弃拆分该对象。受支持的直线区间中，每次读取只对应一个独立的初始定义。无需构建通用控制流图。
+4. `Rename` 按静态出现次数改写每条指令。即使同一个 Evaluate 对象出现两次，也可以分别引用不同的定义。第一段沿用原 Var，随后每段创建同类型 Var、Allocate 及对应的 `initial_buffer_shapes`、`buffer_shapess`、`logic_buffer_shapes` 表项。新名字按声明顺序生成并避开已有名字。仅接受改写时发布 `tl.ascend_ub_split_origins`，记录新名字到原名字的映射。
+
+## 布局选择与风险
+
+原始计划和候选计划使用同一预算与放置算法。原计划超限仍运行候选变换，最终只选择跨度严格更小的版本。两者都超限时报告较小尝试的跨度和下界，保留自动选块器依赖的报错格式。非法固定地址、错误配置和其他编译异常正常传播。
+
+最终选中的 TIR 和规划结果一起发布，`address_map` 和 `size_map` 均按同一组 Var 生成。由 [AscendSyncInsert](../../tilelang-ascend/src/transform/ascend_sync_insert.cc) 分析物理区间重叠并处理流水线依赖。逻辑值死亡不能证明异步 DMA 已经完成，需同时检查生成的同步和设备结果。
+
+## 验证
+
+- [编译测试](../../tilelang-ascend/testing/python/language/test_ascend_ub_split.py) 覆盖重复的语句对象、命名冲突、形状表、回退、超限与恢复、读改写和不确定写入。
+- [板端对照](../scripts/bench_ub_split.py) 删除仅由改写新增的 Allocate，逆替换 Var，再比较原始计算主体。另核对完整 lowering、JIT 生成源码、实际分配大小和地址，并从真实设备读取输出，与对照核逐字节比较。
+- 数值验证、静态容量、规划耗时与执行延迟独立报告。缩小单核 UB 跨度不能直接推出整模型内存或速度收益。

@@ -31,6 +31,7 @@
 #include "../op/ascend.h"
 #include "../op/builtin.h"
 #include "./common/ascend_ub_path.h"
+#include "./common/ascend_ub_split.h"
 #include "./common/attr.h"
 #include "./common/collector.h"
 
@@ -54,6 +55,7 @@ TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_strategy", String);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_path_steps", Integer);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_budget", Integer);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_loop_reuse", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_live_range_split", Bool);
 
 static size_t AlignUp(size_t value, size_t alignment) {
   return ((value + alignment - 1) / alignment) * alignment;
@@ -65,25 +67,14 @@ public:
     bool auto_ascend_memory_planning =
         ctx->GetConfig<Bool>(kAscendMemoryPlanning, Bool(false)).value();
 
-    PrimFuncNode *fptr = f.CopyOnWrite();
-    auto fn_attr = fptr->attrs.CopyOnWrite();
-
-    Map<Var, PrimExpr> external_address_map;
-    if (fn_attr->dict.count("address_map")) {
-      external_address_map =
-          fn_attr->dict.at("address_map").as<Map<Var, PrimExpr>>().value();
-    }
-
-    Map<Var, Array<PrimExpr>> external_shape_map;
-    if (fn_attr->dict.count(kLogicBufferShapes)) {
-      external_shape_map = fn_attr->dict.at(kLogicBufferShapes)
-                               .as<Map<Var, Array<PrimExpr>>>()
-                               .value();
-    } else if (fn_attr->dict.count("buffer_shapess")) {
-      external_shape_map = fn_attr->dict.at("buffer_shapess")
-                               .as<Map<Var, Array<PrimExpr>>>()
-                               .value();
-    }
+    using Addresses = Map<Var, PrimExpr>;
+    using Shapes = Map<Var, Array<PrimExpr>>;
+    auto external_address_map = f->GetAttr<Addresses>("address_map").value_or(Addresses{});
+    auto shapes = [](const PrimFunc &func) {
+      auto logical = func->GetAttr<Shapes>(kLogicBufferShapes);
+      if (logical.defined()) return logical.value();
+      return func->GetAttr<Shapes>("buffer_shapess").value_or(Shapes{});
+    };
 
     String ub_strategy =
         ctx->GetConfig<String>("tl.ascend_ub_strategy", String("")).value();
@@ -103,9 +94,32 @@ public:
                            budget <= ASCEND_SHARED_MEM_SIZE))
         << "tl.ascend_ub_budget requires an explicit UB strategy and a positive "
            "32-byte multiple no larger than " << ASCEND_SHARED_MEM_SIZE;
-    AscendMemoryPlanner planner(f, external_address_map, external_shape_map,
-                                auto_ascend_memory_planning, ub_strategy, auto_sync, path_steps,
-                                budget ? budget : ASCEND_SHARED_MEM_SIZE, loop_reuse);
+    const int64_t limit = budget ? budget : ASCEND_SHARED_MEM_SIZE;
+    auto plan = [&](const PrimFunc &func) {
+      return std::make_unique<AscendMemoryPlanner>(
+          func, external_address_map, shapes(func), auto_ascend_memory_planning, ub_strategy,
+          auto_sync, path_steps, limit, loop_reuse);
+    };
+    auto selected = plan(f);
+    if (ctx->GetConfig<Bool>("tl.ascend_ub_live_range_split", Bool(false)).value() &&
+        auto_sync && ub_strategy == "compact" && external_address_map.empty() &&
+        f->GetAttr<String>("npu_platform").value_or(String("")) == "M300") {
+      // Compare plans under the real limit (which also controls placement
+      // retries). Keep the original IR on ties. Never catch unrelated errors.
+      PrimFunc candidate = selected->SplitCandidate(f);
+      if (!candidate.same_as(f)) {
+        auto alternative = plan(candidate);
+        if (alternative->UBBytes() < selected->UBBytes()) {
+          selected = std::move(alternative);
+          f = std::move(candidate);
+        }
+      }
+    }
+    const auto &planner = *selected;
+    ICHECK_LE(planner.UBBytes(), limit)
+        << "UB layout exceeds budget: " << planner.UBBytes() << " bytes, lower bound "
+        << planner.UBLowerBound() << ", limit " << limit;
+    auto fn_attr = f.CopyOnWrite()->attrs.CopyOnWrite();
     // An explicit zero distinguishes a UB-free kernel from the legacy path.
     if (!ub_strategy.empty()) {
       fn_attr->dict.Set("tl.ascend_ub_bytes", Integer(planner.UBBytes()));
@@ -173,7 +187,18 @@ private:
 
     int64_t UBBytes() const { return ub_bytes_; }
     int64_t UBLiveBytes() const { return ub_live_bytes_; }
+    int64_t UBLowerBound() const { return ub_lower_bound_; }
     int PathIterations() const { return path_iterations_; }
+
+    PrimFunc SplitCandidate(const PrimFunc &func) const {
+      auto target = func->GetAttr<Target>(tvm::attr::kTarget);
+      if (!target.defined()) return func;
+      auto model = target.value()->GetAttr<String>("model").value_or(String(""));
+      if (model != "ascendc" && model != "auto") return func;
+      return AscendUBLiveRangeSplit([this](const PrimExpr &arg, int64_t n, int mask) {
+        return FullUBOperand(arg, n, mask);
+      }).Rewrite(func);
+    }
 
   private:
     struct StorageEntry {
@@ -1108,9 +1133,8 @@ private:
           }
         }
       }
-      ICHECK_LE(best.bytes, limit) << "UB layout exceeds budget: " << best.bytes
-                                   << " bytes, lower bound " << lower_bound
-                                   << ", limit " << limit;
+      // Check the budget once after comparing the original and split plans.
+      ub_lower_bound_ = lower_bound;
       ub_bytes_ = best.bytes;
       for (const auto &placement : best.placed) {
         const VarNode *buf = placement.interval.buffer;
@@ -1530,6 +1554,7 @@ private:
     std::unordered_map<const VarNode *, UBUse> ub_lifetimes_;
     size_t ub_bytes_{0};
     size_t ub_live_bytes_{0};
+    size_t ub_lower_bound_{0};
   };
 };
 
