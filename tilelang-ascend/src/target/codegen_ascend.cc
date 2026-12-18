@@ -33,6 +33,8 @@
 namespace tvm {
 namespace codegen {
 
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_vector_broadcast", Bool);
+
 #define ASCEND_A2A3_L0A_SIZE (65536)
 #define ASCEND_A2A3_L0B_SIZE (65536)
 #define ASCEND_A2A3_L1_SIZE (524032)
@@ -2313,9 +2315,70 @@ void CodeGenTileLangAscend::EmitSelectedRawExpExperiment(
                << ", 1, 1, " << rep_stride << ", " << rep_stride << ");\n";
 }
 
+bool CodeGenTileLangAscend::CanVectorizeUBBroadcast(const CallNode *op) {
+  const auto &args = op->args;
+  if (platform_ != "M300" || args.size() != 9 || !args[3].as<CallNode>())
+    return false;
+  auto ctx = tvm::transform::PassContext::Current();
+  if (!ctx->GetConfig<Bool>("tl.ascend_ub_vector_broadcast", Bool(false)).value() ||
+      !ctx->GetConfig<Bool>("tl.ascend_auto_sync", Bool(false)).value())
+    return false;
+
+  const auto *name = args[0].as<StringImmNode>();
+  const bool across = name && name->value == "Broadcast<float, 2, 1, false>";
+  if (!name || (!across && name->value != "Broadcast<float, 2, 0, false>"))
+    return false;
+  auto number = [](const PrimExpr &arg) -> int64_t {
+    const auto *imm = arg.as<IntImmNode>();
+    return imm ? imm->value : -1;
+  };
+  const int64_t rows = number(args[5]), cols = number(args[6]);
+  constexpr int64_t max_elems = ASCEND_A2A3_UB_SIZE / sizeof(float);
+  if (number(args[4]) != 2 || rows <= 1 || cols <= 1 || cols % 8 ||
+      rows > max_elems / cols || number(args[7]) != (across ? rows : 1) ||
+      number(args[8]) != (across ? 1 : cols))
+    return false;
+
+  // The vector copies require whole aligned rows. In particular, a
+  // [rows, 1] operand must be a packed vector, not a padded column.
+  auto base = [&](const PrimExpr &expr, int mask, int64_t elements) -> int64_t {
+    const auto *ptr = expr.as<CallNode>();
+    if (!ptr || !ptr->op.same_as(builtin::tvm_access_ptr()) ||
+        ptr->args.size() != 5 || ptr->args[0].dtype() != DataType::Float(32) ||
+        number(ptr->args[2]) != 0 || number(ptr->args[3]) != elements ||
+        number(ptr->args[4]) != mask || elements % 8)
+      return -1;
+    const auto *buf = ptr->args[1].as<VarNode>();
+    if (!buf || !buffer_dtypes_.count(buf) || buffer_dtypes_.at(buf) != DataType::Float(32))
+      return -1;
+    Var v = GetRef<Var>(buf);
+    if (GetPtrStorageScope(v) != "shared.ub" || !address_map_.count(v) ||
+        !buffer_shapes_.count(v))
+      return -1;
+    const auto &s = buffer_shapes_.at(v);
+    if (s.size() != 4 || number(s[0]) != number(s[2]) || number(s[1]) != number(s[3]))
+      return -1;
+    const int64_t m = number(s[0]), n = number(s[1]);
+    if (mask == 2 ? (m != rows || n != cols)
+                  : !((m == 1 && n == elements) || (m == elements && n == 1)))
+      return -1;
+    int64_t address = number(address_map_.at(v));
+    return address >= 0 && address % 32 == 0 &&
+                   address <= (max_elems - elements) * 4
+               ? address
+               : -1;
+  };
+  const int64_t length = across ? rows : cols;
+  const int64_t dst = base(args[1], 2, rows * cols);
+  const int64_t src = base(args[2], 1, length);
+  return dst >= 0 && src >= 0 &&
+         (dst + rows * cols * 4 <= src || src + length * 4 <= dst);
+}
+
 void CodeGenTileLangAscend::BroadcastOpCodegen(const CallNode *op) {
   std::string op_name =
-      "tl::ascend::" + Downcast<StringImm>(op->args[0])->value;
+      (CanVectorizeUBBroadcast(op) ? "tl::ascend::M300Vector" : "tl::ascend::") +
+      Downcast<StringImm>(op->args[0])->value;
   const bool has_tmp = op->args[3].as<CallNode>() != nullptr;
   const size_t dim_index = has_tmp ? 4 : 3;
   int dim = op->args[dim_index].as<IntImmNode>()->value;

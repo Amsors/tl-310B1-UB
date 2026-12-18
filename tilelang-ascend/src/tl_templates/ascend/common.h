@@ -2065,6 +2065,26 @@ Broadcast(const LocalTensor<T> &dst, const LocalTensor<T> &src,
                                                   sharedTmpBuffer);
 }
 #else  // dav-m300: loop-based broadcast without AscendC::Broadcast
+// Selected only for dense, non-overlapping FP32 tiles. Both surrounding
+// PIPE_ALL barriers remain in codegen, including for the scalar GetValue.
+template <typename T, int32_t dim, int32_t axis, bool isReuseSource>
+CATLASS_DEVICE void
+M300VectorBroadcast(const LocalTensor<T> &dst, const LocalTensor<T> &src,
+                    LocalTensor<uint8_t>, const uint32_t dstShape[dim],
+                    const uint32_t[dim]) {
+  static_assert(std::is_same_v<T, float> && dim == 2 && !isReuseSource &&
+                (axis == 0 || axis == 1));
+  uint32_t cols = dstShape[1];
+  for (uint32_t row = 0; row < dstShape[0]; ++row) {
+    if constexpr (axis == 0) {
+      AscendC::DataCopy(dst[row * cols], src, cols);
+    } else {
+      AscendC::Duplicate(dst[row * cols], src.GetValue(row),
+                         static_cast<int32_t>(cols));
+    }
+  }
+}
+
 template <typename T, int32_t dim, int32_t axis, bool isReuseSource = false>
 CATLASS_DEVICE void
 Broadcast(const LocalTensor<T> &dst, const LocalTensor<T> &src,

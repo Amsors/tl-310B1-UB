@@ -77,6 +77,11 @@ class PassConfigKey(str, Enum):
     Requires TL_ASCEND_UB_LIVE_RANGE_SPLIT and TL_ASCEND_UB_LOOP_REUSE.
     Incomplete or padded rows are excluded. Disabled by default."""
 
+    TL_ASCEND_UB_VECTOR_BROADCAST = "tl.ascend_ub_vector_broadcast"
+    """Select row copies or vector fills for aligned 2D FP32 UB broadcasts
+    on M300 with automatic synchronization. Independent of UB splitting.
+    Keeps the original layout and both full barriers. Disabled by default."""
+
     TL_ASCEND_AUTO_CV_COMBINE = "tl.ascend_auto_cv_combine"
     """Enable/disable TileLang CombineCV pass. Default: True.
 

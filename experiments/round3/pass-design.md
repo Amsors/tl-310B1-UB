@@ -79,3 +79,16 @@ Cast(xOut_fp32.write(0, 8192), in0_ub.read(0, 8192), CAST_NONE, 8192)
 - [编译测试](../../tilelang-ascend/testing/python/language/test_ascend_ub_split.py) 覆盖重复的语句对象、命名冲突、形状表、回退、超限与恢复、读改写和不确定写入。
 - [板端对照](../scripts/bench_ub_split.py) 删除仅由改写新增的 Allocate，逆替换 Var，再比较原始计算主体。另核对完整 lowering、JIT 生成源码、实际分配大小和地址，并从真实设备读取输出，与对照核逐字节比较。
 - 数值验证、静态容量、规划耗时与执行延迟独立报告。缩小单核 UB 跨度不能直接推出整模型内存或速度收益。
+
+## 独立的广播代码生成选项
+
+分块实验中，量化核的 msprof 指标 `scalar_exe_ratio` 较高。为了单独测量广播实现对耗时的影响，在 [BroadcastOpCodegen](../../tilelang-ascend/src/target/codegen_ascend.cc#L2318) 增加局部指令选择。可在上文配置中追加 `"tl.ascend_ub_vector_broadcast": True`，也可在自动同步已经开启的 M300 AscendC 内核上单独使用。开关默认关闭，不依赖定义拆分。该步骤发生在地址和同步已经确定之后。
+
+| 已有广播语义 | 可替换的实现 |
+|---|---|
+| 轴 0，将一行 C 个 FP32 值复制成 R 行 | 每行执行一次 UB 到 UB 的 `AscendC::DataCopy`，复制 C 个元素 |
+| 轴 1，将 R 个紧凑存储的 FP32 标量分别扩展成一行 | 每行只读一次 `GetValue(row)`，用 `AscendC::Duplicate` 填充 C 个元素 |
+
+选择条件为二维、带工作区参数、禁止复用源数据的原有 FP32 广播。行列都大于 1，列数是 8 的倍数。轴 1 要求源向量也恰好占整数个 32 B 块。操作数必须是零偏移、完整长度、读写掩码正确的独立 UB 区间。代码生成器逐项检查声明类型、逻辑形状、物理形状、32 B 对齐、静态地址范围和两区间不重叠。缺失证明时回退。工作区参数和前后两道 `PipeBarrier<PIPE_ALL>` 保留，算子仍写出完整广播结果。
+
+[M300 模板](../../tilelang-ascend/src/tl_templates/ascend/common.h#L2072)保留原有调用签名。每组实验将 `M300VectorBroadcast` 还原为 `Broadcast`，要求整份 AscendC 源码与对照完全相同。[测试](../../tilelang-ascend/testing/python/language/test_ascend_ub_vector_broadcast.py)还核对设备 IR、未对齐访问、部分覆盖、地址别名和回退。板端专测包含 NaN 载荷、正负零、非规格化数、无穷和随机 32 位数据，按整数位模式逐个比较。
