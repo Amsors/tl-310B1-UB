@@ -8,7 +8,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 
-from audit_round3 import DATA, audit_device, audit_scan, read  # noqa: E402
+from audit_round3 import DATA, audit_decoder, audit_device, audit_page, audit_scan, read  # noqa: E402
 
 
 def write(rows, tmp_path):
@@ -48,3 +48,29 @@ def test_scan_keeps_the_paired_baseline(tmp_path):
     rows[1]["original"]["peak"] += 32
     with pytest.raises(AssertionError):
         audit_scan(write(rows, tmp_path), replay=False)
+
+
+def test_demo_matches_the_fixed_tiling_measurements(tmp_path):
+    path = DATA / "addresses.html"
+    audit_page(path)
+    text = path.read_text()
+    changed = text.replace('"scratch_ubv1":[768,512]', '"scratch_ubv1":[0,512]')
+    assert changed != text
+    broken = tmp_path / "demo.html"
+    broken.write_text(changed)
+    with pytest.raises(AssertionError):
+        audit_page(broken)
+
+
+def test_decoder_checks_each_layer_and_state(tmp_path):
+    path = DATA / "decoder.jsonl"
+    assert audit_decoder(path)["calls_per_policy"] == 2466
+    rows = read(path)
+    for r in rows[4:6]:
+        r["calls"] -= 18
+    with pytest.raises(AssertionError):
+        audit_decoder(write(rows, tmp_path))
+    rows = read(path)
+    rows[4]["prefill"]["history"] = "f" * 64
+    with pytest.raises(AssertionError):
+        audit_decoder(write(rows, tmp_path))

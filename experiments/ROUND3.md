@@ -2,6 +2,8 @@
 
 2026-12-18，OrangePi AIpro 20T，Ascend 310B1，M300，CANN 9.0.0。基线为 [调研](research/README.md) 提交 `189f0002`。本轮直接编译原算子，自动识别完整写入和后续使用，交给原有 `compact` 规划器分配地址。开关默认关闭。详见 [Pass 设计与开关](round3/pass-design.md)。
 
+**[打开交互式地址对照](round3/addresses.html)**。将 HTML 文件下载到本地即可离线打开。先看 Qwen 的第 7、14、18 条指令，观察平方值的空间被门控输入接替，随后新的门控临时值接替权重。切换到融合量化后可以比较仅拆 FP32 和加二维搬入的区别。图中的每一列对应一条静态指令，纵轴表示 UB 地址。数据由[提取脚本](scripts/trace_ub_split.py)从同步前的实际 TIR 生成，并与板端记录核对。
+
 ## 阶段一 · Qwen3.5 直线代码
 
 [原始 delta_output](../models/qwen3_5/tilelang_backend/device_ops.py#L248-L289) 保留 `split_scratch=False`。对相同的 16 个头、宽度 128、输入打包长度 8320、ε = 1e−6 和自动同步配置，仅改变编译开关。另编译已有的手写变体作为对照。三种实现均在 310B1 上运行。
@@ -102,6 +104,39 @@
 
 本阶段的定向编译与同步测试共通过 161 项，其中 55 项直接针对拆分。过滤的 7 项原始设备测试和单独的 3 项 A3 测试沿用阶段二说明的临时适配，10 项在 M300 上复测通过。随附[离线检查](scripts/audit_round3.py)会核对对照缺失、策略退化、地址越界、源代码不一致及设备摘要异常。原始二进制需在板上重新构建。
 
+## 阶段四 · 在完整 Qwen3.5 解码器中验证
+
+[实验脚本](scripts/check_split_decoder.py)从本地 Qwen3.5-0.8B 权重构建一个设备常驻解码器。仅在构造过程中替换 `delta_output` 的编译入口，保留模型传来的四个参数和 `split_scratch=False` 默认值。其余内核、权重和调度共享。原版与自动版都用 `compact` 和 TileLang 自动同步，仅切换独立定义拆分开关。两版生成源码的 SHA-256 分别与阶段一的原核和自动核相同。
+
+24 层中的 18 个 DeltaNet 层共用这对内核。请求各自新建 512 词元缓存，递归分块 16 行，预填充每块最多 8 步。沿用[已有的中英文提示](scripts/check_qwen35.py)，交替交换两版的运行顺序。对每个请求，比较预填充和生成后的卷积历史、递归状态、有效键值缓存，记录每一步的 248320 维 logits。缓存不比较未初始化的空闲位置。另跑 CPU FP32 参考模型。
+
+| 请求 | 输入词元 | 生成上限 | 实际生成 | 每版调用次数 | 设备与 CPU 的 logits 最大绝对差 |
+|---|---:|---:|---:|---:|---:|
+| 英文列数 | 36 | 36 | 36 | 1278 | 0.01651 |
+| 英文算术 | 26 | 20 | 11 | 648 | 0.02330 |
+| 中文问答 | 20 | 12 | 11 | 540 | 0.02664 |
+
+[运行记录](round3/decoder.jsonl)显示，每版实际调用 2466 次，等于各请求 `18 × (输入词元数 − 1 + 生成词元数)` 之和。三次请求的生成词元、全部 logits 和两处缓存检查的字节摘要均一致。58 个词元与 CPU 贪心生成结果相同，其中两个请求提前遇到结束标记。512 B 的收益属于单个核的地址跨度，不能乘以层数或调用次数作为整模型节省量。这里没有测量整模型加速。
+
+## 只改活跃分析，能否达到相同效果
+
+原方案为每个变量保留从首次到末次引用的整段空间。为了分离活跃分析与重命名的贡献，[单地址对照](scripts/audit_ub_holes.py)从拆分版的活跃区间出发，保留完整覆盖证明、循环处理和两段之间的空档，唯一增加的约束是同名变量的不同定义必须使用同一个基址。其余变量仍按现有规划器的区间处理。表中为这套区间约束下的最小地址跨度，单位为 B。
+
+| 输入与分块 | 原方案跨度或下界 | 保留空档，每个变量一个地址 | 拆分后实际跨度 |
+|---|---:|---:|---:|
+| Qwen 门控 | 2336 | 2336 | **1824** |
+| 16×1920，16×960 | 206368 | 179488 | **175648** |
+| 16×2048，16×1024 | 219808 | 191136 | **187040** |
+| 16×1088，整行 | 220768 | 203328 | **185920** |
+| 32×576，整行 | 230976 | 212480 | **194048** |
+| 64×288，整行 | 232832 | 214272 | **195840** |
+
+例如 Qwen 在第 7 条指令需要同时保留平方值、数据、半精度门控输入、权重和归约结果。门控转换后，`gate` 和上述五个对象分别有共存时刻。其中与 `scratch` 的冲突出现在第 18 条。若 `scratch` 的两段固定共用一个地址，6 个对象必须两两错开，大小之和为 2336 B。拆开后第 7 条要求的 1824 B 就足够。
+
+对融合量化，15 个设备形状中，**3 个整行分块在单地址约束下仍超预算**，其余 12 个存在不超预算的单地址分配。16×2048 一例，从 219808 B 到 191136 B 的改善可以由保留空档和更精确的覆盖判断解释，独立寻址再少用 4096 B。无法将全部 32768 B 降幅归给重命名。
+
+验证时对每对同时活跃的变量连一条冲突边。找出一组两两冲突的变量，大小之和给出下界。再给每个变量分配一个地址，逐边检查字节区间不重叠。16 个例子都找到了与下界相等的单地址布局。拆分版则逐条核对实际地址和同时活跃下界。`--witness` 输出每一组冲突变量和完整地址表。离线单地址布局只用作数学对照，未交给同步插入或设备运行。若允许更改其他对象的区间、算子实现或指令调度，下界也可能改变。
+
 ## 复跑
 
 先按[环境指南](../REPRODUCE.md#3-构建-tilelang-并验证-npu)完成一次构建。以下命令在仓库根目录执行，每次使用新的输出目录和 JIT 缓存。
@@ -130,6 +165,16 @@ python experiments/scripts/bench_ub_split.py "$out/dma.jsonl" --suite dma --seed
 python experiments/scripts/scan_ub_split.py "$out/dma-scan.jsonl" --dma
 python experiments/scripts/stress_ub_split.py "$out/stress.jsonl"
 python experiments/scripts/check_m300_regressions.py
+python experiments/scripts/trace_ub_split.py --all-shapes
 python -S experiments/scripts/audit_round3.py --traces "$out/stress.jsonl"
+python -S experiments/scripts/audit_ub_holes.py --witness
 python -S experiments/scripts/audit_round3.py
+```
+
+按[模型复跑指南](../REPRODUCE.md)准备好本地 Qwen3.5 权重和依赖后，复跑完整模型检查。固定形状与地址页检查不依赖模型权重。
+
+```bash
+q3="$HOME/.cache/tilelang-qwen3_5"
+PYTHONPATH="$q3/deps:$PYTHONPATH" HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false \
+    python experiments/scripts/check_split_decoder.py "$out/decoder.jsonl" --weights "$q3/weights"
 ```

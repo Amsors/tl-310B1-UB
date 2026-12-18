@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UB 临时变量拆分 · Ascend 310B1</title>
+<style>
+:root{--ink:#152c3b;--muted:#516877;--line:#d3e0e5;--green:#006b60;--sea:#08776a;--foam:#e1f5ed;--copper:#aa4b1a;--sand:#ffe5ca;--blue:#c2d8e6}
+*{box-sizing:border-box}
+body{margin:0;background:#f4f7f8;color:var(--ink);font:15px/1.55 system-ui,"Noto Sans CJK SC","Microsoft YaHei","WenQuanYi Micro Hei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1220px;padding:28px 30px;margin:auto}
+p,h1,h2,h3{margin:0}
+h1{font-size:clamp(26px,3.3vw,36px);letter-spacing:-.8px}
+h2{font-size:19px}
+small,footer,.note{font-size:13px;color:var(--muted)}
+button,select{color:inherit;cursor:pointer;background:#fff;border:1px solid #b9ccd5;border-radius:8px;padding:6px 13px;font:inherit;font-weight:600}
+button:disabled{cursor:default;opacity:.42}
+button[aria-pressed=true]{background:var(--ink);color:white;border-color:var(--ink)}
+button:enabled:hover{border-color:var(--sea);box-shadow:0 0 0 2px #08776a28}
+:focus-visible{outline:3px solid #dc740c;outline-offset:2px}
+header,.row,nav,.legend,.control,.pair,.metric{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header,.row{justify-content:space-between}
+.tag,code,.mono{font:600 13px/1.5 ui-monospace,"DejaVu Sans Mono",monospace}
+.tag{letter-spacing:1.25px;color:var(--green);font-size:12px}
+.point{margin:16px 0 20px;color:var(--muted)}
+.panel{border:1px solid var(--line);border-radius:14px;background:white;padding:19px 22px;margin:14px 0}
+.metric{align-items:baseline;gap:14px}
+.metric b{font-size:30px;letter-spacing:-1px;line-height:1.3}
+.saving{color:var(--green);font-weight:bold;background:var(--foam);padding:4px 10px;border-radius:6px}
+.charts{display:grid;grid-template-columns:1fr 1fr;gap:25px;margin:18px 0 4px}
+.chart{min-width:0}
+.chart h3{font-size:16px}
+.chart svg{display:block;width:100%;overflow:visible;touch-action:pan-y}
+.chart svg text{fill:var(--muted);font-size:12px}
+.chart svg .label{paint-order:stroke;stroke:#ffffff95;stroke-width:2px;fill:var(--ink);font:600 12px ui-monospace,"DejaVu Sans Mono",monospace;pointer-events:none}
+.chart .bar{stroke:#8faec2;stroke-width:.65;fill:var(--blue)}
+.chart .alias{fill:#a1decb;stroke:var(--sea)}
+.chart .temp{fill:#ffc385;stroke:var(--copper)}
+.chart .active{stroke:var(--ink);stroke-width:2}
+.chart .select{cursor:crosshair}
+.legend{gap:18px;font-size:13px;color:var(--muted)}
+.legend span:before{content:"";display:inline-block;width:11px;height:11px;background:var(--swatch);border-radius:3px;vertical-align:-1px;margin-right:6px}
+.legend .line:before{height:13px;width:2px;border-radius:0;background:var(--ink)}
+.control{border-top:1px solid var(--line);padding-top:18px;margin-top:16px}
+.control button{padding:4px 11px}
+#step{width:64px;text-align:center}
+input[type=range]{accent-color:var(--green);flex:1;min-width:130px;cursor:ew-resize}
+#op{color:var(--green);font-size:15px}
+.pair{align-items:flex-start;gap:22px;margin:13px 0}
+.pair>div{flex:1;min-width:0}
+.pair p{font-size:13px;color:var(--muted);margin-bottom:4px}
+.operand{display:inline-block;margin:2px 6px 2px 0;color:var(--ink);background:#edf2f6;padding:4px 7px;border-radius:5px;overflow-wrap:anywhere}
+.operand.hit{background:var(--sand);color:#76340b}
+#steps{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+#steps button{font-size:13px;font-weight:500}
+#focus{padding:14px 17px;border-radius:9px;background:#f0f6f6}
+#focus code{color:var(--green);overflow-wrap:anywhere}
+summary{font-size:14px;cursor:pointer;font-weight:600;margin-top:12px}
+table{font-size:13px;width:100%;border-collapse:collapse;margin-top:8px;text-align:left}
+th,td{padding:6px 8px;border-bottom:1px solid var(--line)}
+.scroll{overflow-x:auto}
+#limit{margin:17px 4px}
+.limitrow{display:grid;grid-template-columns:112px 1fr 110px;align-items:center;gap:12px;font-size:14px;padding:6px 0}
+.track{height:17px;position:relative;background:#eef3f6;border-radius:4px}
+.track>div{height:100%;background:#dc9364;border-radius:4px}
+.track:after{content:"";position:absolute;left:var(--limit);top:-6px;bottom:-6px;border-left:2px dashed var(--ink)}
+footer{padding:3px 3px 16px}
+@media(max-width:820px){.charts{grid-template-columns:1fr;gap:12px}main{padding:18px 14px}.panel{padding:15px}.metric{gap:9px}.metric b{font-size:24px}.pair{display:block}.pair>div{margin:8px 0}.control{gap:7px}.limitrow{grid-template-columns:78px 1fr 82px;gap:6px;font-size:12px}.legend{gap:9px}button,select{font-size:14px}#op{flex-basis:100%}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div><div class="tag">ASCEND 310B1 &nbsp; / &nbsp; TENSORIR &nbsp; / &nbsp; 03</div><h1>UB 临时变量拆分</h1></div>
+<nav aria-label="选择算子"><button id="qwen">Qwen3.5 门控</button><button id="quant">融合量化</button></nav>
+</header>
+<p class="point" id="description"></p>
+<section class="panel">
+<div class="row"><div class="metric"><b id="before"></b> → <b id="after"></b><span id="saving" class="saving"></span></div>
+<label id="variant">候选方案 <select id="policy"><option value="dma">FP32 与二维搬入</option><option value="split">仅拆 FP32</option></select></label></div>
+<div class="charts"><div class="chart" id="left"></div><div class="chart" id="right"></div></div>
+<div class="row"><div class="legend"><span style="--swatch:#ffc385">拆分对象</span><span style="--swatch:#a1decb">与拆分对象复用地址</span><span style="--swatch:var(--blue)">其余缓冲区</span><span class="line">当前指令</span></div>
+<small>纵轴为 UB 字节偏移，横轴为静态指令序号</small></div>
+<div class="control"><button id="prev" aria-label="上一条指令">←</button><b id="step" class="mono"></b><button id="next" aria-label="下一条指令">→</button><input type="range" id="seek" min="1" value="18" aria-label="选择静态指令"><code id="op"></code></div>
+<div class="pair" aria-live="polite"><div><p>原指令访问的 UB 区间</p><div id="oldops"></div></div><div><p>改写后访问的 UB 区间</p><div id="newops"></div></div></div>
+<div id="steps"></div><div id="focus"></div>
+<details><summary>查看全部地址、首末引用及同步计数</summary><div id="tables"></div></details>
+</section>
+<section class="panel">
+<div class="row"><h2>相同分块能否通过编译</h2><strong>预算 196,352 B</strong></div>
+<p class="note">融合加法、RMSNorm、INT8 动态量化 · 输入 16 × 2048 · 分块 16 × 1024</p>
+<div id="limit"></div>
+<p>保留相同的归约与搬运顺序，拆分后余量为 <strong id="spare"></strong>。三路设备输出在 101 组输入上与同分块对照逐字节一致。</p>
+<p class="note">橙色条表示超限方案的同时活跃下界，绿色条表示已编译内核实际申请的 UB 跨度。虚线标记编译器上限。</p>
+</section>
+<footer>矩形覆盖该变量的首次至末次静态引用。循环体只展示一遍，图中未展开跨迭代依赖与同步事件。横轴不表示执行耗时。数据来自第三轮固定分块实验，同一算子的两张图使用相同的字节刻度。</footer>
+</main>
+<script id="trace" type="application/json">{"boundary":[219808,207520,187040],"budget":196352,"quant":{"dma":{"barriers":42,"buffers":{"abs_max_xg":[28672,28672],"abs_max_xg_row":[0,32],"abs_min_sc":[64,32],"combined_tile":[0,28672],"gamma_1d":[162464,1792],"gamma_bc":[57344,28672],"gamma_fp1d":[143360,3584],"in0_ub":[114688,14336],"in0_ub_ubv1":[28672,14336],"in1_ub":[143360,14336],"in1_ub_ubv1":[114688,14336],"inv_rms_ub":[114688,32],"scalar_ub":[32,32],"scale_out_1d":[0,32],"scale_ub":[129024,32],"sq_acc":[0,28672],"sq_row":[114688,32],"sqrt_ub":[0,32],"tmp_fp32":[114688,28672],"tmp_fp32_ubv1":[114688,28672],"tmp_fp32_ubv2":[28672,28672],"tmp_ub":[157696,4768],"xOut_fp32":[86016,28672],"xOut_out_cast":[114688,14336],"y_clamped":[86016,28672],"y_fp16":[86016,14336],"y_i8":[28672,7168],"y_q_fp32":[28672,28672],"y_rounded":[28672,28672]},"events":14,"ops":[[0,"fill",["sq_acc"]],[0,"fill",["abs_max_xg"]],[1,"copy_gm_to_ub",["in0_ub"]],[1,"copy_gm_to_ub",["in1_ub"]],[1,"cast",["xOut_fp32","in0_ub"]],[1,"cast",["tmp_fp32","in1_ub"]],[1,"add",["xOut_fp32","tmp_fp32"]],[1,"mul_add_dst",["sq_acc","xOut_fp32"]],[1,"cast",["xOut_out_cast","xOut_fp32"]],[1,"copy_ub_to_gm",["xOut_out_cast"]],[1,"copy_gm_to_ub",["gamma_1d"]],[1,"cast",["gamma_fp1d","gamma_1d"]],[1,"broadcast",["gamma_bc","gamma_fp1d","tmp_ub"]],[1,"mul",["tmp_fp32_ubv1","xOut_fp32","gamma_bc"]],[1,"abs",["xOut_fp32","tmp_fp32_ubv1"]],[1,"max",["abs_max_xg","xOut_fp32"]],[0,"reduce_sum",["sq_row","sq_acc","tmp_ub"]],[0,"muls",["sq_row"]],[0,"adds",["sq_row"]],[0,"sqrt",["sqrt_ub","sq_row"]],[0,"fill",["scalar_ub"]],[0,"div",["inv_rms_ub","scalar_ub","sqrt_ub"]],[0,"reduce_max",["abs_max_xg_row","abs_max_xg","tmp_ub"]],[0,"mul",["abs_max_xg_row","inv_rms_ub"]],[0,"fill",["abs_min_sc"]],[0,"max",["abs_max_xg_row","abs_min_sc"]],[0,"fill",["scalar_ub"]],[0,"div",["scale_ub","abs_max_xg_row","scalar_ub"]],[0,"div",["inv_rms_ub","scale_ub"]],[0,"broadcast",["combined_tile","inv_rms_ub","tmp_ub"]],[2,"copy_gm_to_ub",["in0_ub_ubv1"]],[2,"copy_gm_to_ub",["in1_ub_ubv1"]],[2,"cast",["xOut_fp32","in0_ub_ubv1"]],[2,"cast",["tmp_fp32_ubv2","in1_ub_ubv1"]],[2,"add",["xOut_fp32","tmp_fp32_ubv2"]],[2,"copy_gm_to_ub",["gamma_1d"]],[2,"cast",["gamma_fp1d","gamma_1d"]],[2,"broadcast",["gamma_bc","gamma_fp1d","tmp_ub"]],[2,"mul",["y_q_fp32","xOut_fp32","gamma_bc"]],[2,"mul",["y_q_fp32","combined_tile"]],[2,"clamp",["y_clamped","y_q_fp32"]],[2,"round",["y_rounded","y_clamped"]],[2,"cast",["y_fp16","y_rounded"]],[2,"cast",["y_i8","y_fp16"]],[2,"copy_ub_to_gm",["y_i8"]],[0,"copy_ub_to_ub",["scale_ub","scale_out_1d"]],[0,"copy_ub_to_gm",["scale_out_1d"]]],"origins":{"in0_ub_ubv1":"in0_ub","in1_ub_ubv1":"in1_ub","tmp_fp32_ubv1":"tmp_fp32","tmp_fp32_ubv2":"tmp_fp32"},"peak":164256},"original":{"barriers":40,"buffers":{"abs_max_xg":[28672,28672],"abs_max_xg_row":[0,32],"abs_min_sc":[96,32],"combined_tile":[128,28672],"gamma_1d":[86016,1792],"gamma_bc":[87808,28672],"gamma_fp1d":[178592,3584],"in0_ub":[57344,14336],"in1_ub":[71680,14336],"inv_rms_ub":[64,32],"scalar_ub":[32,32],"scale_out_1d":[0,32],"scale_ub":[96,32],"sq_acc":[0,28672],"sq_row":[182176,32],"sqrt_ub":[0,32],"tmp_fp32":[149920,28672],"tmp_ub":[116480,4768],"xOut_fp32":[121248,28672],"xOut_out_cast":[178592,14336],"y_clamped":[121248,28672],"y_fp16":[28800,14336],"y_i8":[43136,7168],"y_q_fp32":[149920,28672],"y_rounded":[149920,28672]},"events":11,"ops":[[0,"fill",["sq_acc"]],[0,"fill",["abs_max_xg"]],[1,"copy_gm_to_ub",["in0_ub"]],[1,"copy_gm_to_ub",["in1_ub"]],[1,"cast",["xOut_fp32","in0_ub"]],[1,"cast",["tmp_fp32","in1_ub"]],[1,"add",["xOut_fp32","tmp_fp32"]],[1,"mul_add_dst",["sq_acc","xOut_fp32"]],[1,"cast",["xOut_out_cast","xOut_fp32"]],[1,"copy_ub_to_gm",["xOut_out_cast"]],[1,"copy_gm_to_ub",["gamma_1d"]],[1,"cast",["gamma_fp1d","gamma_1d"]],[1,"broadcast",["gamma_bc","gamma_fp1d","tmp_ub"]],[1,"mul",["tmp_fp32","xOut_fp32","gamma_bc"]],[1,"abs",["xOut_fp32","tmp_fp32"]],[1,"max",["abs_max_xg","xOut_fp32"]],[0,"reduce_sum",["sq_row","sq_acc","tmp_ub"]],[0,"muls",["sq_row"]],[0,"adds",["sq_row"]],[0,"sqrt",["sqrt_ub","sq_row"]],[0,"fill",["scalar_ub"]],[0,"div",["inv_rms_ub","scalar_ub","sqrt_ub"]],[0,"reduce_max",["abs_max_xg_row","abs_max_xg","tmp_ub"]],[0,"mul",["abs_max_xg_row","inv_rms_ub"]],[0,"fill",["abs_min_sc"]],[0,"max",["abs_max_xg_row","abs_min_sc"]],[0,"fill",["scalar_ub"]],[0,"div",["scale_ub","abs_max_xg_row","scalar_ub"]],[0,"div",["inv_rms_ub","scale_ub"]],[0,"broadcast",["combined_tile","inv_rms_ub","tmp_ub"]],[2,"copy_gm_to_ub",["in0_ub"]],[2,"copy_gm_to_ub",["in1_ub"]],[2,"cast",["xOut_fp32","in0_ub"]],[2,"cast",["tmp_fp32","in1_ub"]],[2,"add",["xOut_fp32","tmp_fp32"]],[2,"copy_gm_to_ub",["gamma_1d"]],[2,"cast",["gamma_fp1d","gamma_1d"]],[2,"broadcast",["gamma_bc","gamma_fp1d","tmp_ub"]],[2,"mul",["y_q_fp32","xOut_fp32","gamma_bc"]],[2,"mul",["y_q_fp32","combined_tile"]],[2,"clamp",["y_clamped","y_q_fp32"]],[2,"round",["y_rounded","y_clamped"]],[2,"cast",["y_fp16","y_rounded"]],[2,"cast",["y_i8","y_fp16"]],[2,"copy_ub_to_gm",["y_i8"]],[0,"copy_ub_to_ub",["scale_ub","scale_out_1d"]],[0,"copy_ub_to_gm",["scale_out_1d"]]],"origins":{},"peak":192928},"split":{"barriers":40,"buffers":{"abs_max_xg":[28672,28672],"abs_max_xg_row":[0,32],"abs_min_sc":[96,32],"combined_tile":[128,28672],"gamma_1d":[86016,1792],"gamma_bc":[87808,28672],"gamma_fp1d":[149920,3584],"in0_ub":[57344,14336],"in1_ub":[71680,14336],"inv_rms_ub":[64,32],"scalar_ub":[32,32],"scale_out_1d":[0,32],"scale_ub":[96,32],"sq_acc":[0,28672],"sq_row":[153504,32],"sqrt_ub":[0,32],"tmp_fp32":[149920,28672],"tmp_fp32_ubv1":[153504,28672],"tmp_fp32_ubv2":[153504,28672],"tmp_ub":[116480,4768],"xOut_fp32":[121248,28672],"xOut_out_cast":[149920,14336],"y_clamped":[121248,28672],"y_fp16":[28800,14336],"y_i8":[43136,7168],"y_q_fp32":[149920,28672],"y_rounded":[149920,28672]},"events":11,"ops":[[0,"fill",["sq_acc"]],[0,"fill",["abs_max_xg"]],[1,"copy_gm_to_ub",["in0_ub"]],[1,"copy_gm_to_ub",["in1_ub"]],[1,"cast",["xOut_fp32","in0_ub"]],[1,"cast",["tmp_fp32","in1_ub"]],[1,"add",["xOut_fp32","tmp_fp32"]],[1,"mul_add_dst",["sq_acc","xOut_fp32"]],[1,"cast",["xOut_out_cast","xOut_fp32"]],[1,"copy_ub_to_gm",["xOut_out_cast"]],[1,"copy_gm_to_ub",["gamma_1d"]],[1,"cast",["gamma_fp1d","gamma_1d"]],[1,"broadcast",["gamma_bc","gamma_fp1d","tmp_ub"]],[1,"mul",["tmp_fp32_ubv1","xOut_fp32","gamma_bc"]],[1,"abs",["xOut_fp32","tmp_fp32_ubv1"]],[1,"max",["abs_max_xg","xOut_fp32"]],[0,"reduce_sum",["sq_row","sq_acc","tmp_ub"]],[0,"muls",["sq_row"]],[0,"adds",["sq_row"]],[0,"sqrt",["sqrt_ub","sq_row"]],[0,"fill",["scalar_ub"]],[0,"div",["inv_rms_ub","scalar_ub","sqrt_ub"]],[0,"reduce_max",["abs_max_xg_row","abs_max_xg","tmp_ub"]],[0,"mul",["abs_max_xg_row","inv_rms_ub"]],[0,"fill",["abs_min_sc"]],[0,"max",["abs_max_xg_row","abs_min_sc"]],[0,"fill",["scalar_ub"]],[0,"div",["scale_ub","abs_max_xg_row","scalar_ub"]],[0,"div",["inv_rms_ub","scale_ub"]],[0,"broadcast",["combined_tile","inv_rms_ub","tmp_ub"]],[2,"copy_gm_to_ub",["in0_ub"]],[2,"copy_gm_to_ub",["in1_ub"]],[2,"cast",["xOut_fp32","in0_ub"]],[2,"cast",["tmp_fp32_ubv2","in1_ub"]],[2,"add",["xOut_fp32","tmp_fp32_ubv2"]],[2,"copy_gm_to_ub",["gamma_1d"]],[2,"cast",["gamma_fp1d","gamma_1d"]],[2,"broadcast",["gamma_bc","gamma_fp1d","tmp_ub"]],[2,"mul",["y_q_fp32","xOut_fp32","gamma_bc"]],[2,"mul",["y_q_fp32","combined_tile"]],[2,"clamp",["y_clamped","y_q_fp32"]],[2,"round",["y_rounded","y_clamped"]],[2,"cast",["y_fp16","y_rounded"]],[2,"cast",["y_i8","y_fp16"]],[2,"copy_ub_to_gm",["y_i8"]],[0,"copy_ub_to_ub",["scale_ub","scale_out_1d"]],[0,"copy_ub_to_gm",["scale_out_1d"]]],"origins":{"tmp_fp32_ubv1":"tmp_fp32","tmp_fp32_ubv2":"tmp_fp32"},"peak":182176}},"qwen":{"original":{"barriers":19,"buffers":{"data":[0,512],"gate":[1824,512],"half_ub":[512,256],"rms":[1792,32],"scale":[768,512],"scratch":[1280,512]},"events":3,"ops":[[0,"copy_gm_to_ub",["data"]],[0,"copy_gm_to_ub",["half_ub"]],[0,"copy_gm_to_ub",["scale"]],[0,"pipe_barrier",[]],[0,"mul",["scratch","data"]],[0,"pipe_barrier",[]],[0,"wholereducesum",["rms","scratch"]],[0,"pipe_barrier",[]],[0,"wholereducesum",["rms"]],[0,"pipe_barrier",[]],[0,"muls",["rms"]],[0,"adds",["rms"]],[0,"sqrt",["rms"]],[0,"cast",["gate","half_ub"]],[0,"pipe_barrier",[]],[0,"muls",["data","rms"]],[0,"mul",["data","scale"]],[0,"muls",["scratch","gate"]],[0,"exp",["scratch"]],[0,"adds",["scratch"]],[0,"div",["gate","scratch"]],[0,"pipe_barrier",[]],[0,"mul",["data","gate"]],[0,"cast",["half_ub","data"]],[0,"pipe_barrier",[]],[0,"copy_ub_to_gm",["half_ub"]]],"origins":{},"peak":2336},"split":{"barriers":20,"buffers":{"data":[0,512],"gate":[1280,512],"half_ub":[512,256],"rms":[1792,32],"scale":[768,512],"scratch":[1280,512],"scratch_ubv1":[768,512]},"events":3,"ops":[[0,"copy_gm_to_ub",["data"]],[0,"copy_gm_to_ub",["half_ub"]],[0,"copy_gm_to_ub",["scale"]],[0,"pipe_barrier",[]],[0,"mul",["scratch","data"]],[0,"pipe_barrier",[]],[0,"wholereducesum",["rms","scratch"]],[0,"pipe_barrier",[]],[0,"wholereducesum",["rms"]],[0,"pipe_barrier",[]],[0,"muls",["rms"]],[0,"adds",["rms"]],[0,"sqrt",["rms"]],[0,"cast",["gate","half_ub"]],[0,"pipe_barrier",[]],[0,"muls",["data","rms"]],[0,"mul",["data","scale"]],[0,"muls",["scratch_ubv1","gate"]],[0,"exp",["scratch_ubv1"]],[0,"adds",["scratch_ubv1"]],[0,"div",["gate","scratch_ubv1"]],[0,"pipe_barrier",[]],[0,"mul",["data","gate"]],[0,"cast",["half_ub","data"]],[0,"pipe_barrier",[]],[0,"copy_ub_to_gm",["half_ub"]]],"origins":{"scratch_ubv1":"scratch"},"peak":1824}}}</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const trace = JSON.parse($("trace").textContent);
+const fmt = n => n.toLocaleString("en-US");
+const region = ([a,n]) => "["+fmt(a)+", "+fmt(a+n)+")";
+const overlap = ([a,n],[b,m]) => a<b+m && b<a+n;
+let example="qwen", step=18;
+const guides={
+  qwen:[[5,"平方写入"],[7,"最后一次读平方"],[14,"装入门控"],[18,"完整覆盖"],[21,"最后一次读门控临时值"]],
+  quant:[[3,"第一路搬入"],[6,"转换结果"],[14,"乘积写入"],[31,"第二遍搬入"],[34,"第二遍转换"]]
+};
+function parts(plan) {
+  return Object.entries(plan.buffers).map(([name,bytes])=>{
+    const used=plan.ops.flatMap((item,i)=>item[2].includes(name)?[i+1]:[]);
+    return {name,bytes,first:used[0],last:used.at(-1),active:used.includes(step)};
+  }).sort((a,b)=>a.bytes[0]-b.bytes[0]||a.first-b.first);
+}
+function color(plan,name,tracked) {
+  if(tracked.has(plan.origins[name]||name))return "temp";
+  return Object.keys(plan.buffers).some(v=>tracked.has(plan.origins[v]||v)&&overlap(plan.buffers[v],plan.buffers[name]))?"alias":"";
+}
+function draw(id,title,plan,tracked,max) {
+  const width=479,height=220,left=63,top=18,unit=width/plan.ops.length,scale=height/max;
+  const y=v=>top+height-v*scale,cut=y(plan.peak);
+  let svg='<svg class="select" viewBox="0 0 552 269" role="img" aria-label="'+title+'的变量地址及静态引用范围">';
+  svg+='<rect x="63" y="18" width="479" height="220" fill="#f7fafb"/>';
+  if(plan.peak<max) {
+    svg+='<rect x="63" y="18" width="479" height="'+(cut-top)+'" fill="#e1f5ed"/>';
+    if(cut-top>19)svg+='<text x="302" y="'+((cut+top)/2+4)+'" text-anchor="middle">空出 '+fmt(max-plan.peak)+' B</text>';
+  }
+  for(const v of [0,max/2,max]) {
+    svg+='<text x="55" y="'+(y(v)+4)+'" text-anchor="end">'+fmt(v)+'</text>';
+    svg+='<path d="M63 '+y(v)+'h479" stroke="#c7d7de" stroke-dasharray="3 3"/>';
+  }
+  let labels="";
+  for(const p of parts(plan)) {
+    const x=left+(p.first-1)*unit,w=(p.last-p.first+1)*unit,h=p.bytes[1]*scale;
+    const high=y(p.bytes[0]+p.bytes[1]),fill=color(plan,p.name,tracked);
+    const root=plan.origins[p.name]||p.name;
+    const ids=[root,...Object.keys(plan.origins).filter(k=>plan.origins[k]===root)];
+    const index=ids.indexOf(p.name)+1;
+    const label=ids.length>1?root+"·"+index:root;
+    const short=ids.length>1?(root==="scratch"?"s":root==="tmp_fp32"?"t":root==="in0_ub"?"a":"b")+index:"";
+    const tip=p.name+"  "+region(p.bytes)+" B  ·  第 "+p.first+" 至 "+p.last+" 条";
+    svg+='<g><title>'+tip+'</title><rect data-name="'+p.name+'" class="bar '+fill+(p.active?' active':'')+'" x="'+(x+.6)+'" y="'+high+'" width="'+(w-1.2)+'" height="'+Math.max(.45,h-.7)+'" rx="'+Math.min(3,h/5)+'"/>';
+    const text=short||(w>6+label.length*7.25?label:"");
+    if(text&&h>=16&&w>3+text.length*7.25)labels+='<text data-for="'+p.name+'" x="'+(x+w/2)+'" y="'+(high+h/2+4)+'" class="label" text-anchor="middle">'+text+'</text>';
+    svg+='</g>';
+  }
+  const px=left+unit*(step-.5);
+  svg+='<path d="M'+px+' 12v232" stroke="#152c3b" stroke-width="1.4" pointer-events="none"/>';
+  svg+=labels;
+  for(const i of [1,Math.round(plan.ops.length/2),plan.ops.length]) {
+    if(Math.abs(i-step)*unit>19)svg+='<text x="'+(left+unit*(i-.5))+'" y="259" text-anchor="middle">'+i+'</text>';
+  }
+  svg+='<rect x="'+(px-13)+'" y="243" width="26" height="22" rx="5" fill="#152c3b"/><text style="fill:white" x="'+px+'" y="259" text-anchor="middle">'+step+'</text></svg>';
+  $(id).innerHTML='<div class="row"><h3>'+title+'</h3><small>'+Object.keys(plan.buffers).length+' 个分配 · '+fmt(plan.peak)+' B</small></div>'+svg;
+  const chart=$(id).querySelector("svg");
+  chart.onclick=e=>{
+    const point=new DOMPoint(e.clientX,e.clientY).matrixTransform(chart.getScreenCTM().inverse());
+    move(1+Math.floor((point.x-left)/unit));
+  };
+}
+function operandList(plan,tracked) {
+  return plan.ops[step-1][2].map(k=>'<code class="operand '+(color(plan,k,tracked)==="temp"?"hit":"")+'">'+k+' '+region(plan.buffers[k])+'</code>').join("")||"全流水屏障，无直接缓冲区操作数";
+}
+function table(plan,title) {
+  return '<h3>'+title+'</h3><p class="note">PipeBarrier × '+plan.barriers+'　 SetFlag × '+plan.events+'</p><div class="scroll"><table><thead><tr><th>变量</th><th>地址区间 / B</th><th>首末引用</th></tr></thead><tbody>'+
+    parts(plan).map(p=>'<tr><td><code>'+p.name+'</code></td><td>'+region(p.bytes)+'</td><td>'+p.first+' – '+p.last+'</td></tr>').join("")+'</tbody></table></div>';
+}
+function render(){
+  const qwen=example==="qwen",data=trace[example],policy=qwen?"split":$("policy").value;
+  const old=data.original,fresh=data[policy],tracked=new Set(Object.values(fresh.origins));
+  $("qwen").setAttribute("aria-pressed",qwen);
+  $("quant").setAttribute("aria-pressed",!qwen);
+  $("variant").hidden=qwen;
+  $("description").textContent=qwen?
+    "delta_output · 16 个头 × 128 列。一个 scratch 先装平方结果，后装门控计算的临时值。对照两次完整写入前后的分配。":
+    "加法、RMSNorm 与动态量化 · 输入 16 × 1792，分块 16 × 896。两个扫描循环各执行两次。对照 FP32 中间值与 FP16 输入的拆分。";
+  $("before").textContent=fmt(old.peak)+" B";
+  $("after").textContent=fmt(fresh.peak)+" B";
+  $("saving").textContent="节省 "+fmt(old.peak-fresh.peak)+" B · "+(100*(1-fresh.peak/old.peak)).toFixed(1)+"%";
+  draw("left","原方案",old,tracked,old.peak);
+  draw("right","自动拆分",fresh,tracked,old.peak);
+  $("step").textContent=step+" / "+old.ops.length;
+  $("prev").disabled=step===1;
+  $("next").disabled=step===old.ops.length;
+  $("seek").max=old.ops.length;
+  $("seek").value=step;
+  const [loop,op]=old.ops[step-1];
+  $("op").textContent=(loop?"循环 "+loop+" · ":"")+op;
+  $("oldops").innerHTML=operandList(old,tracked);
+  $("newops").innerHTML=operandList(fresh,tracked);
+  $("steps").replaceChildren(...guides[example].map(([i,label])=>{
+    const b=document.createElement("button");
+    b.textContent=i+" · "+label; b.setAttribute("aria-pressed",i===step); b.onclick=()=>move(i);
+    return b;
+  }));
+  $("focus").innerHTML=qwen?
+    "第 5–7 条使用 <code>scratch</code>，之后 <code>gate</code> 可以复用它的 1,280 B 起点。第 17 条最后一次读取 <code>scale</code>，第 18 条把门控负值写到它先前的 768 B 起点。第 19–21 条继续使用 <code>scratch_ubv1</code>。":
+    (policy==="dma"?
+      "第 3 和 31 条都把第一路输入完整搬入 UB。<code>in0_ub</code> 和 <code>in0_ub_ubv1</code> 分别从 114,688 B 和 28,672 B 开始。每次转换结束后，这些地址可给随后的 FP32 临时值使用。":
+      "第 6、14 和 34 条分别完整定义一次 <code>tmp_fp32</code>。后两段均从 153,504 B 开始。它们在不同的指令中使用，可共享同一段物理地址。此方案保留两路 FP16 输入的原变量。");
+  $("focus").innerHTML+='<p class="note">'+(qwen?'图中 s1、s2 对应 scratch 的两段引用。':'图中 t、a、b 分别代表 tmp_fp32、in0_ub、in1_ub，数字表示第几次独立定义。')+' 将鼠标移到矩形上可查看变量全名及地址。</p>';
+  $("tables").innerHTML='<div class="pair"><div>'+table(old,"原方案")+'</div><div>'+table(fresh,"自动拆分")+'</div></div>';
+}
+function move(i){
+  step=Math.max(1,Math.min(i,trace[example].original.ops.length)); render();
+}
+$("prev").onclick=()=>move(step-1);
+$("next").onclick=()=>move(step+1);
+$("seek").oninput=e=>move(Number(e.target.value));
+$("qwen").onclick=()=>{example="qwen";move(18)};
+$("quant").onclick=()=>{example="quant";move($("policy").value==="dma"?31:14)};
+$("policy").onchange=e=>move(e.target.value==="dma"?31:14);
+const maximum=Math.max(...trace.boundary)*1.06;
+$("limit").style.setProperty("--limit",trace.budget/maximum*100+"%");
+$("limit").innerHTML=trace.boundary.map((v,i)=>'<div class="limitrow"><span>'+["原方案","仅拆 FP32","加二维搬入"][i]+'</span><div class="track"><div style="width:'+v/maximum*100+'%;'+(v<=trace.budget?'background:#08776a':'')+'"></div></div><strong>'+fmt(v)+' B</strong></div>').join("");
+$("spare").textContent=fmt(trace.budget-trace.boundary[2])+" B";
+render();
+</script>
+</body>
+</html>

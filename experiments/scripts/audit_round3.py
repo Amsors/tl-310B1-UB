@@ -232,6 +232,94 @@ def audit_traces(path: Path) -> None:
         assert v == expected[k] == rows[-1][k]
 
 
+def audit_page(path: Path) -> None:
+    """Check all static reference spans and their link to the measured kernels."""
+    text = path.read_text()
+    payload = text.split('<script id="trace" type="application/json">')[1].split("</script>")[0]
+    data = json.loads(payload)
+    assert data["budget"] == BUDGET
+    for example, suite in (("qwen", "qwen"), ("quant", "dma")):
+        group = data[example]
+        assert set(group) == (
+            {"original", "split"} if suite == "qwen" else {"original", "split", "dma"}
+        )
+        rows = [r for r in read(DATA / f"{suite}.jsonl") if r["kind"] == "kernel"]
+        if suite == "dma":
+            edge = {r["variant"]: r for r in rows if r["shape"] == [16, 2048, 1024]}
+            assert data["boundary"] == [
+                edge["original"]["live"],
+                edge["split"]["live"],
+                edge["dma"]["peak"],
+            ]
+            rows = [r for r in rows if r["shape"] == [16, 1792, 896]]
+        measured = {r["variant"]: r for r in rows}
+        for name, plan in group.items():
+            for key in ("origins", "buffers", "peak", "events", "barriers"):
+                assert plan[key] == measured[name][key]
+            refs = defaultdict(list)
+            restored = []
+            for idx, (phase, op, variables) in enumerate(plan["ops"], 1):
+                for variable in variables:
+                    refs[variable].append(idx)
+                restored.append([phase, op, [plan["origins"].get(v, v) for v in variables]])
+            assert len(restored) == (26 if example == "qwen" else 47)
+            assert restored == group["original"]["ops"]
+            assert refs.keys() == plan["buffers"].keys()
+            # For these examples the plotted first/last reference rectangles
+            # must never intersect both in instruction index and in bytes.
+            prior = []
+            for v, indices in refs.items():
+                start, size = plan["buffers"][v]
+                for a, end, lo, hi in prior:
+                    assert (
+                        end <= start or start + size <= a or hi < indices[0] or indices[-1] < lo
+                    ), (example, name, v)
+                prior.append((start, start + size, indices[0], indices[-1]))
+
+
+def audit_decoder(path: Path) -> dict:
+    rows = read(path)
+    assert rows[0]["budget"] == BUDGET and rows[0]["capacity"] == 512
+    assert rows[0]["block"] == 8 and rows[0]["delta_rows"] == 16
+    assert len(rows) == 14
+    assert rows[3] == dict(kind="model", layers=24, delta_layers=18)
+    known = read(DATA / "qwen.jsonl")
+    for kernel, policy, variant in zip(rows[1:3], ("base", "split"), ("original", "split")):
+        assert kernel["kind"] == "kernel" and kernel["policy"] == policy
+        reference = next(r for r in known if r.get("variant") == variant)
+        assert kernel["args"] == reference["shape"]
+        for field in ("peak", "live", "source_sha256"):
+            assert kernel[field] == reference[field]
+    tokens = calls = agree = 0
+    max_abs = 0
+    for i, name in enumerate(("long-en", "eos-en", "real-zh")):
+        a, b, check = rows[4 + 3 * i : 7 + 3 * i]
+        assert a["kind"] == b["kind"] == "device" and check["kind"] == "check"
+        assert a["case"] == b["case"] == check["case"] == name
+        assert {a["policy"], b["policy"]} == {"base", "split"}
+        assert {k: v for k, v in a.items() if k != "policy"} == {
+            k: v for k, v in b.items() if k != "policy"
+        }
+        steps = len(a["tokens"])
+        assert 0 < steps <= check["planned_tokens"] and check["bitwise"] is True
+        assert steps == check["planned_tokens"] or a["tokens"][-1] == 248044
+        assert a["logits_shape"] == [steps, 248320] and re.fullmatch(
+            r"[0-9a-f]{64}", a["logits_sha256"]
+        )
+        assert a["prefill"]["position"] == len(check["input_ids"]) - 1
+        assert a["final"]["position"] == a["prefill"]["position"] + steps
+        assert a["calls"] == 18 * a["final"]["position"]
+        for stage in ("prefill", "final"):
+            for key in ("history", "recurrent", "keys", "values"):
+                assert re.fullmatch(r"[0-9a-f]{64}", a[stage][key])
+        assert check["cpu_agree"] == (a["tokens"] == check["cpu_ids"])
+        agree += int(check["cpu_agree"])
+        tokens += steps
+        calls += a["calls"]
+        max_abs = max(max_abs, check["cpu_max_abs"])
+    return dict(tokens=tokens, calls_per_policy=calls, cpu_agree=agree, max_abs=max_abs)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--traces", type=Path, help="Also check the full local stress replay")
@@ -246,6 +334,8 @@ def main() -> None:
     print("DMA scan", dma)
     for suite in ("qwen", "quant", "dma"):
         print(suite, audit_device(DATA / f"{suite}.jsonl", suite))
+    audit_page(DATA / "addresses.html")
+    print("Decoder", audit_decoder(DATA / "decoder.jsonl"))
     if args.traces:
         audit_traces(args.traces)
         print("Validated all 2048 stress records")

@@ -40,9 +40,15 @@ UB（Unified Buffer）是向量计算使用的片上缓冲区。规划器要决�
 
 ## 课程选题调研
 
-[TileLang 主线调研](experiments/research/tilelang-main-66134e0e.md)比较 GPU 和 Ascend 950 的存储规划。[310B1 选题报告](experiments/research/README.md)考察如何用到达定义分析拆分同一 UB 临时变量中的独立值，复用已有地址规划器。[第三轮实验](experiments/ROUND3.md)已在 Qwen3.5 原始算子上自动复现手工拆分的 1824 B 布局。融合加法、RMSNorm 和 INT8 动态量化在 16×2048 输入、16×1024 分块下，从 219808 B 的原规划下界降至 187040 B，已通过 310B1 板端比对。
+[TileLang 主线调研](experiments/research/tilelang-main-66134e0e.md)比较 GPU 和 Ascend 950 的存储规划。[310B1 选题报告](experiments/research/README.md)考察如何用到达定义分析拆分同一 UB 临时变量中的独立值，复用已有地址规划器。原始的[32 组手写对照](experiments/research/quant.csv)可用 `python -S experiments/scripts/audit_ub_split.py` 离线核对。
 
-融合量化的[32 组主机端对照](experiments/research/quant.csv)中，手工拆分使静态规划通过数从 19 增至 20。固定输入 16×1920、分块 16×960，原有规划下界为 206368 字节，拆分后实际布局为 194848 字节，满足 196352 字节预算。自动改写和新形状的设备验证仍待完成。可用 `python experiments/scripts/audit_ub_split.py` 离线核对随附数据。
+## 第三轮 · 按独立定义拆分 UB 临时变量
+
+[第三轮报告](experiments/ROUND3.md) · [交互式地址对照](experiments/round3/addresses.html) · [编译开关与适用条件](experiments/round3/pass-design.md) · [C++ 实现](tilelang-ascend/src/transform/common/ascend_ub_split.h)
+
+- Qwen3.5 原始 `delta_output` 的 UB 跨度由 2336 B 降到 1824 B。完整 0.8B 解码器的三条请求中，58 个生成词元、全部 logits 和有效缓存逐字节相同。
+- 融合加法、RMSNorm 和 INT8 动态量化在 16×2048 输入、16×1024 分块下，从 219808 B 的原规划下界降至 187040 B。新方案满足 196352 B 编译预算，已通过 310B1 板端对照。
+- 同一组 248 个原始示例配置通过数从 220 增至 227。收益集中在融合量化。开关默认关闭，可用 `python -S experiments/scripts/audit_round3.py` 离线复核。
 
 ## 编译器入口
 
