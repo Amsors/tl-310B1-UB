@@ -10,7 +10,12 @@ PREFILL_BLOCK_ROWS = 32
 @tilelang.jit(out_idx=[-1])
 def prefill_gemm(n: int, k: int):
     rows = T.symbolic("rows")
-    block_m, block_n, block_k = PREFILL_BLOCK_ROWS, 128, 128
+    if n <= 0 or k <= 0 or n % 64 or k % 64:
+        raise ValueError("Expected positive output and reduction widths divisible by 64")
+    # The first stage of ResNet-18 has only 64 channels.
+    block_m = PREFILL_BLOCK_ROWS
+    block_n = 128 if n % 128 == 0 else 64
+    block_k = 128 if k % 128 == 0 else 64
     n_tiles = n // block_n
 
     @T.prim_func

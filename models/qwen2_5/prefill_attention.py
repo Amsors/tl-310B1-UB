@@ -151,7 +151,7 @@ def prefill_softmax(query_heads: int, rows: int, dim: int):
 
 
 @tilelang.jit(out_idx=[-1])
-def prefill_context(query_heads: int, kv_heads: int, dim: int):
+def prefill_context(query_heads: int, kv_heads: int, dim: int, causal: bool = True):
     rows = T.symbolic("rows")
     block_rows = PREFILL_BLOCK_ROWS
     groups = query_heads // kv_heads
@@ -172,7 +172,8 @@ def prefill_context(query_heads: int, kv_heads: int, dim: int):
             v_l1 = T.alloc_L1((block_rows, dim), "float16")
             context_l0 = T.alloc_L0C((block_rows, dim), "float32")
             with T.Scope("C"):
-                for tile in T.serial(query_tile + 1):
+                # A bidirectional encoder can attend to all tiles, including later ones.
+                for tile in T.serial(query_tile + 1 if causal else tiles):
                     col = tile * block_rows
                     T.copy(probs[head, row, col], prob_l1)
                     T.copy(value[head // groups, col, 0], v_l1)
