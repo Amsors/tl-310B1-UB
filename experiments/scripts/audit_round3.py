@@ -320,9 +320,53 @@ def audit_decoder(path: Path) -> dict:
     return dict(tokens=tokens, calls_per_policy=calls, cpu_agree=agree, max_abs=max_abs)
 
 
+def audit_experiments() -> None:
+    """Rebuild the fixed-address proofs, four timing summaries and broadcast page."""
+    import gzip
+
+    import audit_broadcast_sources
+    import audit_split_tiles
+    import audit_ub_holes
+    import check_vector_rms
+    import scan_vector_broadcast
+    import view_split_tiles
+
+    proofs = audit_ub_holes.audit()
+    assert sum(r["single"] > BUDGET for r in proofs) == 3
+    print("Fixed-address bounds", len(proofs))
+    for name in ("timing", "rows"):
+        folder = DATA / name
+        stats = audit_split_tiles.audit(audit_split_tiles.evidence(folder))
+        assert stats == json.loads((folder / "summary.json").read_text())
+        print(name, stats["kernel_count"], "kernels", stats["tasks"], "device tasks")
+
+    scan = DATA / "vector-scan.jsonl"
+    inventory = scan_vector_broadcast.audit(scan)
+    assert inventory["generated"] == 227 and sum(inventory["selected"].values()) == 180
+    print("Broadcasts", inventory["totals"])
+    print("RMSNorm", check_vector_rms.audit(DATA / "vector-rms.jsonl", scan))
+    records = audit_broadcast_sources.index()
+    sources = json.loads(gzip.decompress(audit_broadcast_sources.ARCHIVE.read_bytes()))
+    audit_broadcast_sources.audit(records, sources)
+    assert len(records) == 88 and len(sources) == 76
+    assert len({r["binary_sha256"] for r in records.values()}) == len(sources)
+    assert len({(r["source_sha256"], r["binary_sha256"]) for r in records.values()}) == len(sources)
+    print("Verified", len(sources), "sources in", len(records), "measurement arms")
+    # The chart rebuilds both broadcast summaries from the individual batches.
+    view_split_tiles.verify_page()
+    for name in ("vector-columns", "vector-rows"):
+        with gzip.open(DATA / name / "tiles-prep.jsonl.gz") as f:
+            assert json.loads(f.readline())["library_sha256"] == read(scan)[0]["library_sha256"]
+        stats = json.loads((DATA / name / "summary.json").read_text())
+        print(name, stats["kernel_count"], "kernels", stats["tasks"], "device tasks")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--traces", type=Path, help="Also check the full local stress replay")
+    parser.add_argument(
+        "--all", action="store_true", help="Include all published timing and code audits"
+    )
     args = parser.parse_args()
     if not __debug__:
         parser.error("Keep assertions enabled")
@@ -339,6 +383,8 @@ def main() -> None:
     if args.traces:
         audit_traces(args.traces)
         print("Validated all 2048 stress records")
+    if args.all:
+        audit_experiments()
 
 
 if __name__ == "__main__":

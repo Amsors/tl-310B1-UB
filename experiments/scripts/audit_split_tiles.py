@@ -33,7 +33,20 @@ COPIES = 3
 HASH = re.compile("[a-f0-9]{64}")
 
 
-def expected(case, axis="columns"):
+def control(policy):
+    return "base" if policy == "vector" else policy.removeprefix("vector_")
+
+
+def expected(case, axis="columns", broadcast=False):
+    if broadcast:
+        assert case != "qwen"
+        scalar = {
+            k: w for k, w in expected(case, axis).items() if k == "base" or k.startswith("dma")
+        }
+        return {
+            **scalar,
+            **{("vector" if k == "base" else "vector_" + k): v for k, v in scalar.items()},
+        }
     if case == "qwen":
         return {"base": None, "split": None}
     n = int(case.split("x")[1])
@@ -49,7 +62,7 @@ def expected(case, axis="columns"):
 
 
 def check_choice(row, axis="columns"):
-    case, name = row["case"], row["policy"]
+    case, name = row["case"], control(row["policy"])
     width = expected(case, axis)[name]
     assert row["width"] == width
     assert 0 < row["live"] <= row["peak"] <= BUDGET and row["peak"] % 32 == 0
@@ -108,9 +121,9 @@ def signature(row):
     return {k: v for k, v in row.items() if k != "jit_ms"}
 
 
-def check_validation(row, trials, axis="columns"):
+def check_validation(row, trials, axis="columns", broadcast=False):
     case = row["case"]
-    widths = expected(case, axis)
+    widths = expected(case, axis, broadcast)
     assert row["seeds"] == trials and row["same_width_bitwise"] is True
     assert row["digest"].keys() == widths.keys()
     hashes = {}
@@ -200,8 +213,12 @@ class Tasks:
 def check_run(rows, tasks=None, cases=None):
     header = rows[0]
     axis = header.get("axis", "columns")
+    broadcast = header.get("broadcast", False)
+    assert isinstance(broadcast, bool)
     assert axis in ("columns", "rows")
     cases = cases or (ROW_CASES if axis == "rows" else CASES)
+    if broadcast:
+        cases = [c for c in cases if c != "qwen"]
     assert header["kind"] == "run" and rows[-1]["kind"] == "end"
     assert header["budget"] == BUDGET and not header["prepare"]
     rng = random.Random(header["seed"])
@@ -216,7 +233,7 @@ def check_run(rows, tasks=None, cases=None):
     rows = iter(rows[1:-1])
     for case in header["cases"]:
         kernels = {}
-        for _ in expected(case, axis):
+        for _ in expected(case, axis, broadcast):
             row = next(rows)
             assert row["kind"] == "kernel" and row["case"] == case
             check_choice(row, axis)
@@ -227,10 +244,22 @@ def check_run(rows, tasks=None, cases=None):
             assert policy not in kernels
             kernels[policy] = signature(row)
             loads[row["source_sha256"], row["binary_sha256"]] += 1
-        assert kernels.keys() == expected(case, axis).keys()
-        assert kernels["base"]["peak"] > kernels["split"]["peak"]
-        if case != "qwen":
-            assert kernels["split"]["peak"] > kernels["dma"]["peak"]
+        assert kernels.keys() == expected(case, axis, broadcast).keys()
+        if broadcast:
+            assert kernels["base"]["peak"] > kernels["dma"]["peak"]
+            for policy, fast in kernels.items():
+                if not policy.startswith("vector"):
+                    continue
+                ref = kernels[control(policy)]
+                assert fast["restored_sha256"] == ref["source_sha256"]
+                for k in ("source_sha256", "binary_sha256"):
+                    assert fast[k] != ref[k]
+                for k in ("args", "rejected", "live", "peak", "events", "barriers"):
+                    assert fast[k] == ref[k]
+        else:
+            assert kernels["base"]["peak"] > kernels["split"]["peak"]
+            if case != "qwen":
+                assert kernels["split"]["peak"] > kernels["dma"]["peak"]
         binaries[case] = kernels
 
     targets = [(case, name) for case in order for name in binaries[case]]
@@ -248,7 +277,7 @@ def check_run(rows, tasks=None, cases=None):
     for case in header["cases"]:
         row = next(rows)
         assert row["kind"] == "validation" and row["case"] == case
-        check_validation(row, trials, axis)
+        check_validation(row, trials, axis, broadcast)
         checks[case] = row
         tile_rows = {
             name: k["args"][3] if axis == "rows" else 16 for name, k in binaries[case].items()
@@ -305,6 +334,16 @@ def summarize(timings):
                 row["vs_fixed_pct"] = [
                     round(v, 3) for v in (fixed["delta_pct"], *fixed["interval_pct"])
                 ]
+            if name.startswith("vector"):
+                scalar = paired_ms(center, centered[control(name)])
+                row["vs_scalar_pct"] = [
+                    round(v, 3) for v in (scalar["delta_pct"], *scalar["interval_pct"])
+                ]
+                if name == "vector_dma":
+                    layout = paired_ms(center, centered["vector"])
+                    row["vs_vector_pct"] = [
+                        round(v, 3) for v in (layout["delta_pct"], *layout["interval_pct"])
+                    ]
             result[name] = row
         out[case] = result
     return out
@@ -340,6 +379,7 @@ def preparation(data, header, binaries):
     assert run["kind"] == "run" and run["prepare"] and rows[-1]["kind"] == "end"
     assert run["budget"] == BUDGET and run["library_sha256"] == header["library_sha256"]
     assert run.get("axis", "columns") == header.get("axis", "columns")
+    assert run.get("broadcast", False) == header.get("broadcast", False)
     assert sorted(run["cases"]) == sorted(binaries)
     expected_order = [(case, policy) for case in run["cases"] for policy in binaries[case]]
     assert [(r["case"], r["policy"]) for r in rows[1:-1]] == expected_order
@@ -350,6 +390,22 @@ def preparation(data, header, binaries):
         assert isfinite(row["jit_ms"]) and row["jit_ms"] > 0
         times["qwen_" + name if case == "qwen" else name].append(row["jit_ms"])
     return {k: round(median(v), 3) for k, v in times.items()}
+
+
+def check_controls(axis, kernels, checks):
+    """Independently match the earlier scalar sources and outputs for all shared arms."""
+    previous = DATA / ("rows" if axis == "rows" else "timing") / "tiles-main.jsonl.gz"
+    rows = list(map(json.loads, gzip.decompress(previous.read_bytes()).splitlines()))
+    scalar, validation, _ = check_run(rows)
+    for case, arms in kernels.items():
+        for name, kernel in arms.items():
+            if name.startswith("vector"):
+                continue
+            old = scalar[case][name]
+            for key in old.keys() - {"binary_sha256"}:
+                assert kernel[key] == old[key], (case, name, key)
+            if validation[case]["seeds"] == checks[case]["seeds"]:
+                assert checks[case]["digest"][name] == validation[case]["digest"][name]
 
 
 def audit(files):
@@ -375,6 +431,8 @@ def audit(files):
         results[name] = summarize(timings)
     assert len({r["seed"] for r in runs.values()}) == 3
     assert runs["main"]["cases"] != runs["repeat"]["cases"]
+    if runs["main"].get("broadcast"):
+        check_controls(axis, first, validation)
     quant = [c for c in validation if c != "qwen"]
     widened = [c for c in quant if len(set(expected(c, axis).values())) > 1]
     trials = runs["main"]["trials"]

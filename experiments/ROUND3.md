@@ -2,7 +2,18 @@
 
 2026-12-18，OrangePi AIpro 20T，Ascend 310B1，M300，CANN 9.0.0。基线为 [调研](research/README.md) 提交 `189f0002`。本轮直接编译原算子，自动识别完整写入和后续使用，交给原有 `compact` 规划器分配地址。开关默认关闭。详见 [Pass 设计与开关](round3/pass-design.md)。
 
+**核心问题是同一个变量先后承载的两个值，能否使用不同的物理地址。** 编译器需要证明第二次写入会覆盖全部旧值，确定每个读取使用哪一次写入的结果，再检查复用地址时的异步依赖。
+
+| 课程问题 | 本轮证据 |
+|---|---|
+| 只改活跃区间够不够 | 在[同一套区间约束](#只改活跃分析能否达到相同效果)下，Qwen 门控的单地址最优值为 2336 B，拆分后为 1824 B。另有 3 个整行量化分块需要独立寻址才能满足预算。 |
+| 如何防止读到旧值 | [反例和独立验证](#反例和独立验证)检查 2048 个随机程序，另在真实循环上检查 DMA 事件。[完整解码器](#阶段四--在完整-qwen35-解码器中验证)的 58 步 logits 和有效缓存都逐字节相同。 |
+| 对现有程序有多少用处 | [16 类示例](#相同样本复扫)有 220 → 227 组通过容量检查，总计 248 组。增加的 7 组全部来自同一个融合量化算子。 |
+| 空间缩小是否意味着加速 | [分块对照](#阶段五--拆开地址以后怎样使用多出来的空间)中，列分块变宽后设备任务更慢。最大的实测延迟收益来自[单独替换广播](round3/broadcast.md)。 |
+
 **[打开交互式地址对照](round3/addresses.html)**。将 HTML 文件下载到本地即可离线打开。先看 Qwen 的第 7、14、18 条指令，观察平方值的空间被门控输入接替，随后新的门控临时值接替权重。切换到融合量化后可以比较仅拆 FP32 和加二维搬入的区别。图中的每一列对应一条静态指令，纵轴表示 UB 地址。数据由[提取脚本](scripts/trace_ub_split.py)从同步前的实际 TIR 生成，并与板端记录核对。
+
+**[打开交互式耗时对照](round3/latency.html)**。选择输入形状和计时方式。横向每对柱子只改变广播，纵向可以对比地址拆分和分块调整。对应的[广播专项报告](round3/broadcast.md)给出代码生成条件、输出验证和逐项归因。
 
 ## 阶段一 · Qwen3.5 直线代码
 
@@ -192,11 +203,50 @@ Qwen 门控的主机时间变化分别为 +1.08% 和 −5.07%。设备端中位�
 
 列分块实验使用新 JIT 缓存。[准备记录](round3/timing/tiles-prep.jsonl.gz)中 9 个相同量化分块的 `choice.compile()` 完整 JIT 耗时中位数分别为 13.20、12.99、13.80 s，包含毕昇编译与库加载，不含此前候选筛选。只对每个特化首次编译一次，各组顺序没有平衡，不能据此断言提速或回退。行分块实验复用其中部分缓存，不能将其准备阶段当作冷编译测量。
 
-列分块实验原核的 9 个量化形状，msprof `scalar_exe_ratio` 的中位数在 0.983 至 0.991。12 条任务缺少静态元数据，保留它们的任务耗时，排除其流水线计数。不同流水线可重叠，该比值不能直接解释为某个算子的耗时占比。[M300 广播模板](../tilelang-ascend/src/tl_templates/ascend/common.h#L2067-L2107)中存在逐元素的标量循环，适合单独做实现对照。
+列分块实验原核的 9 个量化形状，msprof `scalar_exe_ratio` 的中位数在 0.983 至 0.991。12 条任务缺少静态元数据，保留它们的任务耗时，排除其流水线计数。不同流水线可重叠，该比值不能直接解释为某个算子的耗时占比。[M300 广播模板](../tilelang-ascend/src/tl_templates/ascend/common.h#L2088-L2128)中存在逐元素的标量循环，适合单独做实现对照。
+
+## 阶段六 · 单独测量广播、地址和分块的影响
+
+在 M300 的 AscendC 代码生成中增加 `tl.ascend_ub_vector_broadcast`，和临时变量拆分可以独立开关。已知源、目的都是连续且不重叠的完整二维 FP32 数据时，沿行复制一行权重用 `DataCopy`，每个缩放系数填满一行用 `Duplicate`。保留原工作区和前后屏障。只在开启 TileLang 自动同步且满足[完整选择条件](round3/pass-design.md#独立的广播代码生成选项)时启用，默认关闭。
+
+在相同 227 个可规划的配置中，180 个至少命中一次，覆盖 6 类算子。独立的 RMSNorm 有 12 个形状、1212 组输入，设备输出与原广播逐字节一致。其余静态命中不能据此推断设备表现。本文的速度数据仅针对融合量化。
+
+| 只改变的因素 | 设备结果 |
+|---|---|
+| 原布局和分块固定，改用向量广播 | 9 个列分块实验形状的耗时下降 **71.88% 至 92.06%**，输出逐字节相同 |
+| 向量广播和分块固定，允许拆分 | 两组实验的配对变化均在 ±0.63% 以内，方向不一 |
+| 拆分和向量广播固定，增加列数 | 8 个形状的耗时增加 44.88% 至 90.72%，改变了归约顺序 |
+| 拆分和向量广播固定，增加行数 | 6 个形状的耗时下降 1.733% 至 4.425%，输出逐字节相同 |
+
+例如 128×4096 的原布局配合向量广播，在 16×512 分块上用时 2845.2 µs。拆分后，16×1024 和 32×512 都能放下，元素数相同，设备耗时分别为 5042.5 和 2733.9 µs。对这个算子可优先使用向量广播，需要扩大分块时先保持归约宽度、尝试增行，并以实测选择。没有改动默认选块策略。[最小演示](round3/broadcast.md#只验证选块)可在已有构建上只重现编译器选择。
+
+详见[广播专项报告](round3/broadcast.md)和[交互式耗时对照](round3/latency.html)。两组交叉实验记录了 14872 条设备任务，随附 76 份内核源码。每对源码还原广播函数名后完全一致。独立复测中，64×512 的增行主机耗时区间包含零。所有测量均来自同一块一直报告 `Alarm` 的开发板。
+
+### 回归范围
+
+| 检查 | 结果 |
+|---|---|
+| 拆分、策略、广播和同步 | 159 项通过，含 7 项新增的 M300 广播设备测试 |
+| 原有内存规划 | 25 项通过，沿用阶段二的环境限制，过滤 7 项原版设备测试 |
+| [M300 临时适配](scripts/check_m300_regressions.py) | 过滤的 7 项和另 3 项指定 A3 的测试经适配后共 10 项通过。没有 A3 板端结果 |
+| [实验脚本](tests) | 79 项通过，包含归档复核、损坏记录反例和第二轮的模型算子回归。既有 `wholereducemax` 与 `wholereducesum` 调用触发 12 条弃用警告 |
+| 两个离线页面 | 在 Chromium 上核对 26 条门控指令、两个各 47 条指令的量化方案和 45 种耗时选择，检查窄屏布局和无外部网络请求 |
+
+前两次合并运行编译器测试时进程收到终止信号，原因未确认。上述前两组分进程验证后，又保留逐项日志在同一进程完整重跑，184 项通过，7 项过滤。
 
 ## 复跑
 
-先按[环境指南](../REPRODUCE.md#3-构建-tilelang-并验证-npu)完成一次构建。以下命令在仓库根目录执行，每次使用新的输出目录和 JIT 缓存。
+**只复核现有结果**时，在仓库根目录执行 `python -S experiments/scripts/audit_round3.py --all`。这条命令仅用标准库检查地址、模型输出记录、单地址下界和广播源码，按每批发起顺序重新关联四份设备跟踪，重算配对摘要和耗时图数据。原始模型权重、编译库和设备二进制不随仓库分发。离线复核无法重新执行内核，也无法从摘要恢复原始张量。
+
+在没有开发板的电脑上演示，可以从已提交版本导出一个离线包。解压后进到 `round3-offline` 目录执行同一条复核命令，或直接打开 `experiments/round3` 下的两份 HTML。包内保留作为对照的上轮调研记录。编译器和模型源码链接需要在完整仓库中查看。已用 Python 3.9、3.10、3.11 验证标准库复核。
+
+```bash
+mkdir -p experiments/output
+git archive --format=zip --prefix=round3-offline/ -o experiments/output/round3-offline.zip HEAD \
+    experiments/ROUND3.md experiments/round3 experiments/scripts experiments/research/quant.jsonl
+```
+
+**重新编译和运行**时，先按[环境指南](../REPRODUCE.md#3-构建-tilelang-并验证-npu)完成一次构建。以下命令在仓库根目录执行，每次使用新的输出目录和 JIT 缓存。
 
 ```bash
 source ascend310b/run_310b.sh
@@ -209,7 +259,9 @@ mkdir -p experiments/output
 out=$(mktemp -d experiments/output/ub03.XXXXXXXX)
 export TILELANG_CACHE_DIR="$PWD/$out/jit"
 td=tilelang-ascend/testing/python/language
-python -m pytest -q "$td"/test_ascend_{ub_split,ub_strategy,memory_planning,sync_insert,sync_insert_one_trip}.py -k 'not test_npu'
+python -m pytest -q "$td"/test_ascend_{ub_vector_broadcast,ub_split,ub_strategy,sync_insert,sync_insert_one_trip}.py
+python -m pytest -q "$td"/test_ascend_memory_planning.py -k 'not test_npu'
+python -m pytest -q experiments/tests
 python experiments/scripts/bench_ub_split.py "$out/qwen.jsonl" --seeds 101
 ```
 

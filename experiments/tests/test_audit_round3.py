@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 import pytest
@@ -20,6 +21,18 @@ def write(rows, tmp_path):
 def test_published_dma_records():
     assert audit_scan(DATA / "dma-scan.jsonl", replay=False)["examples"]["fits"] == 227
     assert audit_device(DATA / "dma.jsonl", "dma")["pairs"] == 1515
+
+
+def test_all_archives_and_pages_without_site_packages(tmp_path):
+    script = DATA.parent / "scripts" / "audit_round3.py"
+    output = subprocess.check_output(
+        [sys.executable, "-S", str(script), "--all"], cwd=tmp_path, text=True
+    )
+    assert "Fixed-address bounds 16" in output
+    assert "Verified 76 sources in 88 measurement arms" in output
+    assert "Verified device and host comparisons for 9 + 6 cases" in output
+    for count in (6591, 4056, 8788, 6084):
+        assert f" {count} device tasks" in output
 
 
 @pytest.mark.parametrize(

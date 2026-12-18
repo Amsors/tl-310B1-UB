@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 # Use one build and one cache for all stages so processes load identical binaries.
 set -eo pipefail
-if [[ $# -lt 2 || ( $2 != columns && $2 != rows ) ]]; then
-    echo "Usage: bash $0 OUTPUT columns|rows [prepare main repeat profile audit]" >&2
+if [[ $# -lt 2 || ! $2 =~ ^(columns|rows)(-vector)?$ ]]; then
+    echo "Usage: bash $0 OUTPUT columns|rows|columns-vector|rows-vector [prepare main repeat profile audit]" >&2
     exit 2
 fi
 mkdir -p -- "$1"
 out=$(cd -- "$1" && pwd)
-axis=$2
+axis=${2%-vector}
+extra=()
+if [[ $2 == *-vector ]]; then
+    extra+=(--broadcast)
+fi
 shift 2
 if [[ $# == 0 ]]; then
     set -- prepare main repeat profile audit
@@ -26,6 +30,9 @@ if [[ $axis == rows ]]; then
     out=$out/rows
     mkdir -p -- "$out"
 fi
+if [[ ${#extra[@]} -gt 0 ]]; then
+    seed=$((seed + 20))
+fi
 bench=experiments/scripts/bench_split_tiles.py
 for stage in "$@"; do
     if [[ $stage == audit ]]; then
@@ -40,7 +47,7 @@ for stage in "$@"; do
         echo "Existing $stage data in $out. Choose a fresh output directory." >&2
         exit 1
     fi
-    job=("$(command -v python)" "$bench" "$prefix.jsonl" --axis "$axis")
+    job=("$(command -v python)" "$bench" "$prefix.jsonl" --axis "$axis" "${extra[@]}")
     case $stage in
         prepare) "${job[@]}" --prepare 2>&1 | tee "$prefix.log" ;;
         main) "${job[@]}" --seed "$((seed + 1))" 2>&1 | tee "$prefix.log" ;;

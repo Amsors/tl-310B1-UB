@@ -20,6 +20,7 @@ from scan_ub import EXAMPLES, load_example
 from stress_ub import BUDGET
 
 FUSED = load_example(EXAMPLES["quant_norm"][0])
+VECTOR = "tl.ascend_ub_vector_broadcast"
 SHAPES = (
     "qwen",
     "16x1024",
@@ -52,7 +53,7 @@ def batched(m: int, n: int, width: int, rows: int):
     return quant.single_vector(prim)
 
 
-def policies(case: str, axis: str = "columns"):
+def policies(case: str, axis: str = "columns", broadcast: bool = False):
     """Fixed arms isolate placement. Wider arms re-run the same ordered search."""
     cfg = {"tl.ascend_auto_sync": True, "tl.ascend_ub_strategy": "compact"}
     if case == "qwen":
@@ -80,7 +81,11 @@ def policies(case: str, axis: str = "columns"):
     base = choose(candidates)
     fixed = base.args[2]
     yield "base", base, fixed
-    for name, enabled in (("split", {SPLIT: True}), ("dma", {SPLIT: True, DMA: True})):
+    dma = {SPLIT: True, DMA: True}
+    variants = [("split", {SPLIT: True}), ("dma", dma)]
+    if broadcast:
+        variants = [("dma", dma), ("vector", {VECTOR: True}), ("vector_dma", {**dma, VECTOR: True})]
+    for name, enabled in variants:
         wide = choose(candidates, **enabled)
         if wide.args == base.args:
             yield name, wide, fixed
@@ -90,9 +95,9 @@ def policies(case: str, axis: str = "columns"):
             yield name + suffix, wide, wide.args[2]
 
 
-def build(records, case, axis):
+def build(records, case, axis, broadcast):
     compiled = {}
-    for name, choice, width in policies(case, axis):
+    for name, choice, width in policies(case, axis, broadcast):
         start = perf_counter_ns()
         kernel = choice.compile()
         ms = (perf_counter_ns() - start) / 1e6
@@ -100,9 +105,21 @@ def build(records, case, axis):
         assert init_bytes(source) == choice.peak <= BUDGET
         assert not kernel.adapter.result_idx and not kernel.adapter.workspace_idx
         assert not kernel.adapter.auto_gm_idx
-        assert (name == "base") == ("_ubv1" not in source)
+        assert (name in ("base", "vector")) == ("_ubv1" not in source)
         if case != "qwen":
-            assert ("in0_ub_ubv1" in source) == name.startswith("dma")
+            assert ("in0_ub_ubv1" in source) == ("dma" in name)
+        paired = {}
+        if name.startswith("vector"):
+            control = "base" if name == "vector" else name.removeprefix("vector_")
+            original = compiled[control][0].get_kernel_source()
+            assert original.count("tl::ascend::Broadcast<float, 2, 0, false>") == 2
+            assert original.count("tl::ascend::Broadcast<float, 2, 1, false>") == 1
+            assert source.count("tl::ascend::M300VectorBroadcast<") == 3
+            restored = source.replace("M300VectorBroadcast", "Broadcast")
+            assert restored == original
+            paired["restored_sha256"] = sha256(restored.encode()).hexdigest()
+        else:
+            assert "M300VectorBroadcast" not in source
         records.add(
             "kernel",
             case=case,
@@ -117,6 +134,7 @@ def build(records, case, axis):
             binary_sha256=sha256(Path(kernel.adapter.lib._name).read_bytes()).hexdigest(),
             barriers=source.count("PipeBarrier<"),
             events=source.count("SetFlag<"),
+            **paired,
         )
         compiled[name] = (kernel, width)
         print(case, name, width, choice.peak, "B", round(ms), "ms JIT", flush=True)
@@ -245,6 +263,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--axis", choices=("columns", "rows"), default="columns")
+    parser.add_argument(
+        "--broadcast", action="store_true", help="Cross UB splitting with vector broadcast"
+    )
     parser.add_argument("--cases", nargs="+")
     parser.add_argument("--seed", type=int, default=3103)
     parser.add_argument(
@@ -258,6 +279,8 @@ def main():
     if min(args.trials, args.warmup, args.repeats, args.batch) <= 0 or not __debug__:
         parser.error("Use positive counts and keep assertions enabled")
     choices = SHAPES if args.axis == "columns" else ROW_SHAPES
+    if args.broadcast:
+        choices = tuple(c for c in choices if c != "qwen")
     if args.cases is None:
         args.cases = choices
     if not set(args.cases) <= set(choices):
@@ -271,6 +294,7 @@ def main():
     records.add(
         "run",
         axis=args.axis,
+        broadcast=args.broadcast,
         prepare=args.prepare,
         cases=cases,
         batch=args.batch,
@@ -282,7 +306,7 @@ def main():
         library_sha256=sha256(Path(tilelang._LIB_PATH).read_bytes()).hexdigest(),
         **board(),
     )
-    programs = {case: build(records, case, args.axis) for case in cases}
+    programs = {case: build(records, case, args.axis, args.broadcast) for case in cases}
     if not args.prepare:
         with TemporaryDirectory(dir=args.output.parent) as tmp:
             loaded = {case: {} for case in cases}
