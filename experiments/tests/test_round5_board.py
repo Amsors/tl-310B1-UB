@@ -22,6 +22,7 @@ def test_bert_gelu_on_device(width, dtype, off):
     if not hasattr(torch, "npu") or not torch.npu.is_available():
         pytest.skip("No NPU")
     dims = [(width, dtype, width)]
+    assert bias_gelu.__jit_impl__.out_idx == [-1]
     size = 10 * width
     prepared = []
     for budget in (12 * width, size):
@@ -40,6 +41,7 @@ def test_bert_gelu_on_device(width, dtype, off):
                 compile_flags=["--cce-auto-sync=off"],
             )
         prepared.append(kernel)
+        assert kernel.adapter.result_idx == [2] and bias_gelu.__jit_impl__.out_idx == [-1]
     for seed in range(13):
         gen = torch.Generator().manual_seed(seed)
         rows = (1, 13, 32, 129, 512)[seed % 5]

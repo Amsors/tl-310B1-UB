@@ -33,6 +33,9 @@ class BaseKernelAdapter(ABC):
             memory_idx = [memory_idx]
 
         elif isinstance(memory_idx, list):
+            # The JIT factory reuses this list in cache keys and for other
+            # specializations. Resolve negative indices only for this adapter.
+            memory_idx = memory_idx.copy()
             for i, idx in enumerate(memory_idx):
                 if idx >= len(params) or idx < -len(params):
                     raise ValueError(
