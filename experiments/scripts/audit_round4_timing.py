@@ -32,19 +32,21 @@ def evidence(folder, name):
 
 
 class Tasks:
-    def __init__(self, raw):
+    def __init__(self, raw, ops=OPS):
+        self.ops = ops
         self.rows = iter(csv.DictReader(io.StringIO(raw.decode("utf-8-sig"))))
         self.count = self.missing = self.last = 0
         self.stream = None
         self.counters = defaultdict(list)
         self.incomplete = defaultdict(set)
+        self.missing_by_phase = defaultdict(int)
 
-    def get(self, variant, batch, key=None):
+    def get(self, variant, batch, key=None, *, phase="unspecified"):
         total = 0.0
         for _ in range(batch):
             r = next(self.rows, None)
             assert r and r["Device_id"] == "0" and r["Task Type"] == "AI_CORE"
-            assert r["OP Type"] == OPS[variant.family], (self.count, variant, r["OP Type"])
+            assert r["OP Type"] == self.ops[variant.family], (self.count, variant, r["OP Type"])
             start = Decimal(r["Task Start Time(us)"].strip())
             assert start > self.last
             self.last = start
@@ -54,6 +56,7 @@ class Tasks:
             if r["OP State"] == "N/A":
                 assert int(r["Block Num"]) == 0
                 self.missing += 1
+                self.missing_by_phase[phase] += 1
             else:
                 assert r["OP State"] == "static" and int(r["Block Num"]) == variant.blocks
                 if key is not None:
@@ -128,6 +131,14 @@ def read_stage(folder, tag, stage, tasks=None):
                 check_output(checks[case], case, variants[case], opts["trials"])
         assert next(stream, None) is None
         return run["library_sha256"], signatures, checks, samples
+    checks, samples = read_batches(stream, run, signatures, variants, rng, tasks)
+    return run["library_sha256"], signatures, checks, samples
+
+
+def read_batches(stream, run, signatures, variants, rng, tasks):
+    """Replay library, case and per-round order for the common three-handle protocol."""
+    cases = run["cases"]
+    checks, samples = {}, {}
     targets = list(signatures)
     rng.shuffle(targets)
     for key in targets:
@@ -144,7 +155,7 @@ def read_stage(folder, tag, stage, tasks=None):
         if tasks:
             for _ in range(run["trials"]):
                 for v in group:
-                    tasks.get(v, 3)
+                    tasks.get(v, 3, phase="check")
         for rep in range(-run["warmup"], run["repeats"]):
             rng.shuffle(order)
             row = next(stream)
@@ -155,7 +166,12 @@ def read_stage(folder, tag, stage, tasks=None):
                 key = (case, name)
                 if tasks:
                     missing = tasks.missing
-                    us = tasks.get(by_name[name], run["batch"], key if rep >= 0 else None)
+                    us = tasks.get(
+                        by_name[name],
+                        run["batch"],
+                        key if rep >= 0 else None,
+                        phase="timed" if rep >= 0 else "warmup",
+                    )
                     if rep >= 0 and tasks.missing != missing:
                         tasks.incomplete[key].add(rep)
                 else:
@@ -164,7 +180,7 @@ def read_stage(folder, tag, stage, tasks=None):
                     values = samples.setdefault(key, defaultdict(dict))
                     values[rep][index] = us
     assert next(stream, None) is None
-    return run["library_sha256"], signatures, checks, samples
+    return checks, samples
 
 
 def summary(folder, tag):
@@ -200,24 +216,7 @@ def summary(folder, tag):
             assert task_counts[stage][0] == len(binaries) * 3 * (
                 opts["trials"] + (opts["warmup"] + opts["repeats"]) * opts["batch"]
             )
-        for (case, name), series in samples.items():
-            center = {i: median(d.values()) for i, d in series.items()}
-            handles = [median(d[j] for d in series.values()) for j in range(3)]
-            record = {
-                "us": median(center.values()),
-                "paired": center,
-                "spread_pct": 100 * (max(handles) / min(handles) - 1),
-            }
-            if tasks:
-                # Discard a whole matched round for the sensitivity check
-                # even if only one launch lacked block/counter metadata.
-                record["incomplete"] = sorted(tasks.incomplete[case, name])
-            if tasks and tasks.counters[case, name]:
-                rates = tasks.counters[case, name]
-                record.update(
-                    scalar=median(v[0] for v in rates), vector=median(v[1] for v in rates)
-                )
-            results[case][name][stage] = record
+        summarize_samples(results, samples, stage, tasks)
     return dict(
         library=lib,
         tasks=task_counts,
@@ -226,6 +225,27 @@ def summary(folder, tag):
         binaries=binaries,
         extended=extra,
     )
+
+
+def summarize_samples(results, samples, stage, tasks):
+    """Collapse three handles within each round, retaining metadata loss by round."""
+    for (case, name), series in samples.items():
+        center = {i: median(d.values()) for i, d in series.items()}
+        handles = [median(d[j] for d in series.values()) for j in range(3)]
+        record = {
+            "us": median(center.values()),
+            "paired": center,
+            "handles": handles,
+            "spread_pct": 100 * (max(handles) / min(handles) - 1),
+        }
+        if tasks:
+            # Discard a whole matched round for the sensitivity check
+            # even if only one launch lacked block/counter metadata.
+            record["incomplete"] = sorted(tasks.incomplete[case, name])
+        if tasks and tasks.counters[case, name]:
+            rates = tasks.counters[case, name]
+            record.update(scalar=median(v[0] for v in rates), vector=median(v[1] for v in rates))
+        results[case][name][stage] = record
 
 
 def center(row, profile=True):

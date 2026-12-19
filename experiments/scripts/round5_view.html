@@ -1,0 +1,469 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>UB 容量与执行时间 · 第五轮实验</title>
+<style>
+:root{--ink:#162b36;--muted:#516774;--blue:#265fa7;--teal:#00796c;--rust:#a43d20;--bg:#f1f5f6;--border:#d7e1e4;--soft:#e3f2ef;--light:#f7fafb}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+header{background:#102d39;color:#fff;padding:26px 0 0}
+.wrap{width:min(1130px,94%);margin:auto}
+h1,h2,h3,p,dl,dd{margin:0}
+h1{font-size:clamp(22px,3.2vw,34px);letter-spacing:.03em;font-weight:650;margin:5px 0 10px}
+h2{font-size:20px;margin-bottom:7px}h3{font-size:16px;margin-bottom:5px}
+header p{color:#c3d8df;letter-spacing:.07em;font-size:13px}
+nav{display:flex;gap:24px;margin-top:14px;flex-wrap:wrap}
+button,select{font:inherit;color:inherit;cursor:pointer;background:white;border:1px solid #b8cbd2;border-radius:6px;padding:6px 12px;min-height:39px}
+button:hover,summary:hover{color:var(--teal);border-color:var(--teal)}
+button[aria-pressed=true]{background:#13594f;border-color:#13594f;color:white}
+nav button,nav button[aria-pressed=true]{background:none;border:none;border-bottom:3px solid transparent;border-radius:0;font-weight:600;padding:10px 2px;color:#c3d8df}
+nav button[aria-pressed=true]{border-color:#72ddca;color:white}
+nav button:hover{color:white}
+:focus-visible{outline:3px solid #cf7b12;outline-offset:2px}
+main{padding:18px 0 0}
+section,.panel,details{background:white;border:1px solid var(--border);border-radius:10px;padding:19px 22px;margin-bottom:14px;min-width:0}
+section>p,.explain,small,footer{color:var(--muted);font-size:14px}
+section>p + p{margin-top:7px}
+section>p strong{color:var(--ink)}
+.flex,.line,.control{display:flex;align-items:center;flex-wrap:wrap;gap:10px 16px}
+.line{justify-content:space-between}
+.buttons{display:flex;gap:6px;flex-wrap:wrap}
+.control label{display:grid;gap:4px;color:var(--muted);font-size:13px}
+select{font-size:15px;color:var(--ink);max-width:100%}
+.control{align-items:end;margin-bottom:14px}
+.control .grow{flex:1;min-width:min(280px,100%)}
+.mini{font-size:13px;color:var(--muted)}
+.badge{display:inline-block;padding:2px 8px;border-radius:4px;background:var(--soft);color:#07594f;font-size:13px;font-weight:600}
+.stats{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1px;background:var(--border);padding:0;overflow:hidden}
+.stats div{background:white;padding:13px 20px}
+.stats span,.stats small{font-size:13px;display:block;color:var(--muted)}
+.stats b{display:block;color:var(--ink);font-size:clamp(20px,2.6vw,27px);line-height:1.5}
+.stats b.good,.good{color:var(--teal);font-weight:600}
+.stats b.bad,.bad{color:var(--rust);font-weight:600}
+.scroller{overflow:auto;margin:12px 0 4px;max-width:100%}
+table{border-collapse:collapse;width:100%;font-size:14px;text-align:right;white-space:nowrap}
+td,th{padding:8px 12px;border-bottom:1px solid #e4ebef;font-weight:400}
+th:first-child,td:first-child{text-align:left}
+th{font-weight:550;background:var(--light);color:var(--muted);font-size:13px}
+tr:last-child td{border:0}
+tr.picked{background:#eaf6f3}
+tr.pickable{cursor:pointer}
+tr.pickable:hover{background:#f1f7fa}
+tr.pickable td:first-child{font-weight:600}
+td button{font-size:13px;min-height:30px;padding:2px 8px}
+.bar{display:inline-block;vertical-align:middle;width:70px;height:7px;background:#dee8ed;border-radius:3px;margin:0 0 0 9px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--blue)}
+.picked .bar i{background:var(--teal)}
+#groupTimes .bar{width:clamp(60px,19vw,220px);height:10px}
+#groupTimes td:last-child{text-align:left}
+#groupTimes tr.picked .bar i{background:var(--teal)}
+.splitView{display:grid;grid-template-columns:1.05fr 1fr;gap:14px;align-items:start}
+#splitInfo{position:sticky;top:14px}
+#splitGrid{display:grid;grid-template-columns:auto repeat(2,minmax(0,1fr));gap:5px 7px;align-items:center;font-size:14px}
+#splitGrid span{text-align:center;color:var(--muted);font-size:13px}
+#splitGrid b{font-weight:500;padding-right:8px}
+#splitGrid button{border-color:transparent;min-height:34px;padding:3px 5px;background:#eef3f6;font-weight:600;color:var(--ink)}
+#splitGrid .bad{color:#963c1f;background:#fae6de}
+#splitGrid .good{color:#006254;background:#daf1eb}
+#splitGrid button[aria-pressed=true]{outline:2px solid var(--ink);outline-offset:0}
+.states{display:grid;grid-template-columns:repeat(auto-fill,minmax(56px,1fr));gap:6px;margin:12px 0}
+.states button{font-size:13px;padding:5px 0;font-weight:600;border-color:transparent}
+.states button.active{outline:2px solid var(--ink);outline-offset:1px}
+.states .fast{background:#daf1eb;color:#006254}.states .slow{background:#fae6de;color:#933519}
+.states .near{background:#ebf1f4;color:#34515f}
+#why{border-left:3px solid var(--teal);padding:7px 14px;background:var(--light);margin:12px 0;line-height:1.8}
+#readout{margin:10px 0 4px}
+input{accent-color:var(--teal);min-width:0}
+input[type=range]{width:100%;height:24px;margin:7px 0}
+summary{font-weight:600;cursor:pointer}
+summary + p{margin-top:12px}
+details>p{font-size:14px;color:var(--muted)}
+code{font:13px/1.6 ui-monospace,monospace;overflow-wrap:anywhere}
+svg{width:100%;height:105px;display:block;cursor:pointer}
+.legend{font-size:13px;color:var(--muted);margin:9px 0}
+.dot{display:inline-block;height:10px;width:10px;border-radius:50%;margin-right:6px}
+.old{background:#365c99}.new{background:var(--teal)}
+.addr{height:46px;background:repeating-linear-gradient(90deg,#edf2f4 0 calc(16.66667% - 1px),#dae5e9 calc(16.66667% - 1px) 16.66667%);position:relative;margin:5px 0 10px;border-radius:4px;overflow:hidden}
+.addr b{position:absolute;display:flex;justify-content:center;align-items:center;font:bold clamp(11px,1.4vw,14px)/1.2 ui-monospace,monospace;height:100%;color:white;overflow:hidden;border-right:2px solid white;text-align:center;overflow-wrap:anywhere}
+.addr b.overlap{background:#994416}
+.addr i{position:absolute;inset:0 0 0 83.3333%;border-left:2px dashed #6c3524;z-index:1;background:repeating-linear-gradient(135deg,#99441610 0 3px,transparent 3px 8px)}
+.axis{display:flex;justify-content:space-between;color:var(--muted);font-size:12px;margin-top:3px}
+.short{font-size:13px;color:var(--muted)}
+footer{padding:5px 0 25px}
+[hidden]{display:none!important}
+@media(max-width:680px){
+ body{font-size:14px}
+ section,details{padding:14px}
+ .wrap{width:94%}
+ .stats div{padding:11px 8px}
+ .stats b{font-size:18px}
+ .stats small,.stats span{font-size:12px}
+ nav{gap:0 14px;font-size:13px;display:grid;grid-template-columns:repeat(2,max-content)}
+ th,td{padding:7px 8px}
+ .control label{width:100%}
+ .control .grow{flex:auto}
+ .scroller{margin-right:-9px}
+ .states{grid-template-columns:repeat(auto-fill,minmax(48px,1fr))}
+ .addr b{font-size:10px}
+}
+@media(max-width:920px){
+ .splitView{display:flex;flex-direction:column-reverse;gap:0;align-items:stretch}
+ #splitInfo{position:static}
+ #splitGrid button{min-height:40px}
+}
+</style>
+<header>
+ <div class="wrap">
+  <p>ASCEND 310B1　/　TILELANG　/　第五轮</p>
+  <h1>UB 容量与执行时间</h1>
+  <nav aria-label="实验视图">
+   <button id="openCases" aria-pressed="true">选块与性能</button>
+   <button id="openSplit" aria-pressed="false" hidden>拆分与融合</button>
+   <button id="openGelu" aria-pressed="false">GELU 地址复用</button>
+   <button id="openGroup" aria-pressed="false" hidden>BERT 原生预算</button>
+  </nav>
+ </div>
+</header>
+<main class="wrap">
+<div id="cases">
+ <section>
+  <div class="control">
+   <label>实验组<select id="suite" aria-label="实验组"><option value="fixed">固定分块</option><option value="rows">固定列宽，调整行数</option><option value="hidden">LSTM 整行与半行</option><option value="width">允许改变归约列宽</option></select></label>
+   <label class="grow">输入与分块<select id="input" aria-label="输入与分块"></select></label>
+   <label>与 D 对比<select id="ref" aria-label="选择对照"><option value="A">A　第三轮</option><option value="B">B　第四轮全开</option><option value="C">C　仅超限改写</option><option value="E">E　设备选优</option></select></label>
+   <div class="buttons"><button id="device" aria-pressed="true">设备</button><button id="host" aria-pressed="false">主机</button></div>
+  </div>
+  <div class="states" id="states" aria-label="同组各输入的配对时间变化"></div>
+  <p id="groupSummary"></p>
+ </section>
+ <div class="panel stats" id="kpi" aria-live="polite"></div>
+ <section>
+  <div class="line"><h2 id="title"></h2><span class="badge" id="mode"></span></div>
+  <div id="why"></div>
+  <p id="readout"></p>
+  <div class="scroller" tabindex="0"><table id="choices" aria-label="五种选择的空间和时间"></table></div>
+  <p id="sampleNote"></p>
+ </section>
+ <details id="paths">
+  <summary>选块顺序与超限原因</summary>
+  <p>单位为 B。按列从上到下取第一项可行解。红色表示本次规划超限。此处也记录没有进入计时的候选。</p>
+  <div class="scroller" tabindex="0"><table id="attempts" aria-label="各分块的规划结果"></table></div>
+ </details>
+ <details id="programList">
+  <summary id="programTitle">实际运行的程序</summary>
+  <p id="widthNote"></p>
+  <div class="scroller" tabindex="0"><table id="programs" aria-label="全部可行程序的设备时间"></table></div>
+  <p>按独立的两次设备采样中心值排序。相同分块、相同生成代码只编译计时一次。短摘要取自生成代码的 SHA-256。</p>
+ </details>
+ <details>
+  <summary>如何读这些结果</summary>
+  <p id="coverage"></p>
+  <p>A 沿用第三轮。B 加入广播拆分、逐元素拆分和双轴融合。C 在 A 超出预算时启用 B。D 先检查 A，空间足够时仅筛选循环内的轴 0 广播。超限时优先尝试拆分，再试融合，最后才考虑受保护的同址复用。</p>
+  <p>E 用单独一次设备采样在本输入的合格程序中选优。E 的正式结果取自另外两次采样。事后最短时间只用于估算候选集合剩余的改进空间。</p>
+  <p>每轮先取三个加载实例的中位数。每个进程再对各轮取中位数，两个进程的中心值用于显示绝对耗时。百分比对同轮时间之比取中位数。因此表中两列绝对时间直接相除可能得到不同结果。区间来自 2000 次配对重采样，只描述本次样本。</p>
+  <p>固定分块包括 18 组融合量化、6 组 RMSNorm 和 4 组 LSTM 向量程序。相同列宽的结果须逐字节相同。允许改列宽的实验另报相对 D 的 INT8 与行缩放变化。全部输入各检查 101 个种子。</p>
+ </details>
+</div>
+<div id="split" hidden>
+ <section>
+  <h2>已经拆分广播变量，再融合乘法会更快吗？</h2>
+  <p>补充实验使用 32 个新量化输入。A 沿用第三轮，S 只增加广播定义拆分，F 在 S 上继续融合轴 0。三者的分块和归约顺序相同，101 个种子的设备结果逐字节一致。</p>
+  <div class="control" style="margin:14px 0 0">
+   <label>静态筛选<select id="filter"><option value="excluded">未通过 · D 选择 A</option><option value="accepted">通过 · D 选择 F</option><option value="all">全部输入</option></select></label>
+   <label class="grow">设备耗时对照<select id="pair"><option value="S_vs_A">S 对 A · 拆分的作用</option><option value="F_vs_S">F 对 S · 继续融合的作用</option><option value="F_vs_A">F 对 A · 两步的共同作用</option><option value="P_vs_D">P 对 D · 未通过时改用 S</option><option value="P_vs_A">P 对 A · 备选决策的作用</option></select></label>
+   <label>查看输入<select id="splitInput"></select></label>
+  </div>
+ </section>
+ <div class="panel stats" id="splitStats" aria-live="polite"></div>
+ <div class="splitView">
+  <section>
+   <h2>同一分块，不同列循环次数</h2>
+   <p style="margin-bottom:11px">负值表示更快，绿色和橙色标出变化超过 1% 的输入。选择数字查看两次采样。</p>
+   <div id="splitGrid"></div>
+  </section>
+  <section id="splitInfo">
+   <h2 id="splitName"></h2>
+   <p id="splitLabel"></p>
+   <div class="scroller" tabindex="0"><table id="splitTimes" aria-label="三种程序的空间与耗时"></table></div>
+   <p id="splitPair" aria-live="polite"></p>
+   <p id="splitHint"></p>
+  </section>
+ </div>
+ <section>
+  <h2>补充实验的判据</h2>
+  <p>只看未通过筛选的 16 个输入。先检验拆分是否节约超过 1% 的时间，再检验继续融合是否增加超过 1% 的时间。分别要求中位数达到阈值，且至少 12 个输入在两次进程中方向一致。</p>
+  <p id="splitChecks"></p>
+  <p>P 在筛选通过时用 F，否则用 S。它只用于本组比较，编译器仍执行 D。独立的第三次设备采样未参与这些估计。</p>
+ </section>
+</div>
+<div id="memory" hidden>
+ <section>
+  <div class="line">
+   <h2>最后一次读取与第一次写入</h2>
+   <label>原模型算子　<select id="gelu" aria-label="GELU 的列宽"><option value="512">编码器 · 512 列</option><option value="128">预测头 · 128 列</option></select></label>
+  </div>
+  <p id="memoryStory"></p>
+  <div class="legend flex"><span><i class="dot old"></i>第三轮</span><span><i class="dot new"></i>最后一次读取后复用</span><span>纵轴为存活字节数，横轴为语句序号，虚线为预算</span></div>
+  <svg id="plot" role="img" aria-label="两种规划在各语句上的存活字节数" viewBox="0 0 920 100" preserveAspectRatio="none"></svg>
+  <input id="step" aria-label="语句序号" type="range" min="1" value="6">
+  <div class="line">
+   <div class="buttons"><button id="back" aria-label="上一条语句">←</button><button id="forward" aria-label="下一条语句">→</button></div>
+   <div class="buttons" id="jump"></div>
+  </div>
+ </section>
+ <section>
+  <div class="line"><h2 id="stepTitle"></h2><span id="change" class="badge"></span></div>
+  <p id="stepNote" aria-live="polite"></p>
+  <div class="axis" id="axis"></div>
+  <div class="addr" id="before"></div>
+  <div class="short" id="baseStats"></div>
+  <div class="addr" id="after"></div>
+  <div class="short" id="optStats"></div>
+  <p style="margin-top:15px">横向位置是实际 UB 地址，条带宽度对应分配大小。虚线表示收紧后的预算。棕色标出在同一条指令中交接的两个变量，箭头左边的旧值用完后由右边的新值覆盖。</p>
+ </section>
+ <details open>
+  <summary>六处可验证的地址交接</summary>
+  <div class="scroller" tabindex="0"><table id="edges" aria-label="可复用的读写边"></table></div>
+  <p>仅对这两份直线程序，离线复核逐对检查了所有相交的地址区间。每次交接须同时满足整块读写、源值最后读取、目标首次写入、指令允许该操作数原地更新，以及前一条语句为全流水屏障。</p>
+ </details>
+ <section id="bertStats"></section>
+</div>
+<div id="grouped" hidden>
+ <section>
+  <h2>默认预算下，一个分块处理多少行合适？</h2>
+  <p>把 BERT-Tiny 连续 32 行各 512 列的激活看作 16,384 列。A 需要 196,608 B，超限 256 B，退到每块 16 行。D 复用六处地址，32 行共用 163,840 B。整模型只修改编码器这两个调用。</p>
+  <div class="control" style="margin:14px 0 0">
+   <label>计时范围<select id="range"><option value="encoder">GELU 单次设备任务</option><option value="model">整模型主机同步</option></select></label>
+   <label class="grow">输入<select id="groupInput"></select></label>
+   <label>与 D 对比<select id="groupBase"><option value="A">A · 同接口 16 行</option><option value="direct16">直接合并 16 行</option><option value="native">原模型 · 每块 1 行</option></select></label>
+  </div>
+ </section>
+ <div class="panel stats" id="groupKpi" aria-live="polite"></div>
+ <section>
+  <h2 id="groupTitle"></h2>
+  <p id="groupText"></p>
+  <div class="scroller" tabindex="0"><table id="groupTimes" aria-label="各分块大小的绝对时间"></table></div>
+  <p id="groupNote"></p>
+ </section>
+ <section>
+  <h2>如何区分合并多行和改写地址的作用</h2>
+  <p>对比 D 和 A，输入视图与预展开偏置相同。对比直接合并 16 行的版本，可以检查 A 在 32 行内部切分的成本。对比原模型，还包含合并行、访问偏置和形状变换的影响。原模型复测与原模型使用同一份已加载程序。</p>
+  <p id="groupCost"></p>
+ </section>
+</div>
+</main>
+<footer class="wrap"><span id="health"></span><br>编译库摘要　<code id="lib"></code></footer>
+<script type="application/json" id="payload">__R5_DATA__</script>
+<script>
+"use strict";
+const $=id=>document.getElementById(id), data=JSON.parse($("payload").textContent);
+const fmt=n=>n.toLocaleString("en-US"), us=x=>x.toFixed(2), pct=x=>(x>0?"+":"")+x.toFixed(2)+"%";
+const tone=x=>x< -1?"good":x>1?"bad":"";
+const tag=(s,c)=>'<span class="'+c+'">'+s+'</span>';
+const names={A:"第三轮",B:"第四轮全开",C:"仅超限改写",D:"新控制器",E:"设备选优"};
+const route={r3:"保留原规划",both:"第四轮全开",axis0:"轴 0 融合",point:"逐元素拆分",broadcast:"广播拆分"};
+const bar=(n,limit)=>'<span class="bar"><i style="width:'+100*n/limit+'%"></i></span>';
+function table(el,heads,body,classes=[]){
+ $(el).innerHTML="<thead><tr>"+heads.map(h=>"<th>"+h+"</th>").join("")+"</tr></thead><tbody>"+
+ body.map((row,i)=>'<tr class="'+(classes[i]||"")+'">'+row.map(cell=>"<td>"+cell+"</td>").join("")+"</tr>").join("")+"</tbody>";
+}
+function tab(id){
+ for(const [button,panel] of [["openCases","cases"],["openGelu","memory"],["openGroup","grouped"],["openSplit","split"]]){
+  $(panel).hidden=id!==panel;$(button).setAttribute("aria-pressed",id===panel)
+ }
+ if(id==="memory")renderMemory();
+ if(id==="grouped")fillGroup();
+ if(id==="split")fillSplit();
+}
+$("lib").textContent=data.lib.slice(0,16);
+$("health").textContent="M300 设备记录显示 "+data.board.states.join("、")+"，起止温度 "+data.board.temperature_c.join("–")+" °C。记录中单比特和双比特 ECC 错误数均为 0。";
+$("openCases").onclick=()=>tab("cases");$("openGelu").onclick=()=>tab("memory");
+$("openGroup").hidden=!data.native;$("openGroup").onclick=()=>tab("grouped");
+$("openSplit").hidden=!data.split;$("openSplit").onclick=()=>tab("split");
+const label=r=>r.id.replace("q-","量化 ").replace("lstm-","LSTM ").replace("rms-","RMSNorm ").replace("float16-","FP16 · ").replace("float-","FP32 · ").replace("x"," × ");
+function title(r){return label(r)+(r.kind=="fixed"?"　分块 "+r.route[0][0]:"")}
+let group=[],clock=0;
+function fill(){
+ group=data.items.filter(r=>r.kind==$("suite").value);
+ $("input").replaceChildren(...group.map((r,i)=>new Option(title(r),i)));show();
+}
+function metric(label,main,sub,cls=""){
+ return "<div><span>"+label+"</span><b class='"+cls+"'>"+main+"</b><small>"+sub+"</small></div>";
+}
+function fillSplit(){
+ const s=data.split,mode=$("filter").value,all=s.cases.filter(r=>mode==="all"||r.screened===(mode==="accepted"));
+ const current=$("splitInput").value;
+ $("splitInput").replaceChildren(...all.map(r=>new Option(label(r),r.id)));
+ if(all.some(r=>r.id===current))$("splitInput").value=current;
+ const node=$("splitGrid"),blocks=new Map();
+ node.innerHTML="<span>行 × 列</span><span>2 次循环</span><span>11 次循环</span>";
+ for(const r of all){
+  if(!blocks.has(r.tile))blocks.set(r.tile,{});blocks.get(r.tile)[r.trips]=r;
+ }
+ for(const [key,group] of blocks){
+  const head=document.createElement("b");head.textContent=key.slice(3).replace("x"," × ");node.append(head);
+  for(const t of [2,11]){
+   const r=group[t],b=document.createElement("button");
+   b.dataset.key=r.id;b.onclick=()=>{$("splitInput").value=r.id;showSplit()};node.append(b);
+  }
+ }
+ const c=s.checks,results=s.groups.excluded;
+ const describe=(k,n)=>pct(results[k].median)+"，"+n+" 项两次方向一致";
+ $("splitChecks").textContent="S 对 A 为 "+describe("S_vs_A",results.S_vs_A.faster_both)+"，"+(c.split?"达到":"未达")+"判据。F 对 S 为 "+describe("F_vs_S",results.F_vs_S.slower_both)+"，"+(c.fusion?"达到":"未达")+"判据。S 相对 A 回退超过 1% 的有 "+results.S_vs_A.slower_by_1+" 项。";
+ showSplit();
+}
+function showSplit(){
+ const s=data.split,p=$("pair").value,filter=$("filter").value,group=s.groups[filter][p];
+ const x=s.cases.find(r=>r.id===$("splitInput").value),pair=x.device[p];
+ const byTrips=n=>{
+  const t=s.groups[filter+"_"+n][p];return metric("循环 "+n+" 次",pct(t.median),t.n+" 项的中位数",tone(t.median))
+ };
+ $("splitStats").innerHTML=metric(group.n+" 项配对变化中位数",pct(group.median),"两次均快 "+group.faster_both+" 项",tone(group.median))+
+  byTrips(2)+byTrips(11);
+ for(const b of $("splitGrid").querySelectorAll("button")){
+  const r=s.cases.find(v=>v.id===b.dataset.key),d=r.device[p].delta;
+  b.textContent=pct(d);b.className=tone(d);b.setAttribute("aria-pressed",r.id===x.id);
+  b.title=label(r)+"，"+r.trips+" 次循环，"+pct(d);b.setAttribute("aria-label",b.title);
+ }
+ const a=x.screened?"F":"A",u=x.screened?"F":"S";
+ $("splitName").textContent=label(x);
+ $("splitLabel").textContent="分块 "+x.tile.slice(3).replace("x"," × ")+"，列循环 "+x.trips+" 次。"+(x.screened?"通过":"未通过")+"静态筛选，D 用 "+a+"，P 用 "+u+"。";
+ const desc={A:"原规划",S:"只拆分",F:"再融合"};
+ table("splitTimes",["版本","跨度 / B","时间 / μs"],Object.keys(desc).map(k=>[k+" "+desc[k],fmt(x.span[k]),us(x.us[k])]),Object.keys(desc).map(k=>k===a?"picked":""));
+ $("splitPair").textContent=p.replace("_vs_"," 对 ")+" 的配对变化为 "+pct(pair.delta)+"，两次分别为 "+pair.processes.map(pct).join(" 和 ")+"。95% 重采样区间为 ["+pair.ci.map(pct).join(", ")+"]。";
+ $("splitHint").textContent="表中浅绿色行为 D 实际选中的程序。绝对时间取两次采样中位数的均值，百分比由同轮实测值配对计算。";
+}
+$("filter").onchange=fillSplit;$("pair").onchange=$("splitInput").onchange=showSplit;
+function fillGroup(){
+ const list=data.native[$("range").value].items;
+ $("groupInput").replaceChildren(...list.map((r,i)=>new Option(r.title+" · "+r.rows+" 行",i)));
+ $("groupInput").value=list.length-1;showGroup();
+}
+function showGroup(){
+ const d=data.native,scope=$("range").value,e=d[scope],device=scope==="encoder",row=e.items[+$("groupInput").value];
+ const base=$("groupBase").value,key="D_vs_"+base,pair=row.change[key],summary=e.comparisons[key];
+ const time=n=>device?us(n): (n/1000).toFixed(3),unit=device?"μs":"ms",span=pair.ci;
+ $("groupKpi").innerHTML=metric("当前输入 · D 的时间变化",pct(pair.delta),"两次分别为 "+pair.processes.map(pct).join(" 和 "),tone(pair.delta))+
+  metric(summary.n+" 项变化的中位数",pct(summary.median),summary.faster_both+" 项两次均快",tone(summary.median))+
+  metric("最坏变化",pct(summary.worst),summary.slower_by_1+" 项回退超过 1%",tone(summary.worst));
+ $("groupTitle").textContent=row.title+" · "+row.rows+" 行";
+ $("groupText").textContent="D 相对"+$("groupBase").selectedOptions[0].text+" 的 95% 配对重采样区间为 ["+span.map(pct).join("，")+"]。负值表示耗时下降。";
+ const order=["native","echo","rows1","rows2","rows4","rows8","direct16","A","D"].filter(k=>k in row.us);
+ const titles={native:"原模型",echo:"原模型复测",direct16:"直接合并 16 行",A:"A · 半块",D:"D · 整块"};
+ const limit=Math.max(...Object.values(row.us));
+ table("groupTimes",["版本","每块行数","每层 GELU 块数","时间 / "+unit,"相对长度"],order.map(k=>{
+   const n=d.folds[k]||1;
+   return [titles[k]||("按 "+n+" 行切分"),n,row.rows/n,time(row.us[k]),bar(row.us[k],limit)]
+ }),order.map(k=>k==="D"?"picked":""));
+ $("groupNote").textContent=device?"使用真实输入单独重放，每行读写同样数量的元素。这里不含其余层、主机调度和准备偏置的时间。":"整模型包括两层编码器、遮词预测头、视图和同步。这里每列的块数仅指其中一层的 GELU。";
+ $("groupCost").textContent="连续激活只改变视图。按 32 行预展开偏置使两层合计增加 "+fmt(d.extra)+" B 常驻存储，计时不含一次性展开。三个多行版本在 "+fmt(d.validated)+" 个输入的全部输出上与原模型逐字节一致。";
+}
+$("range").onchange=fillGroup;$("groupInput").onchange=$("groupBase").onchange=showGroup;
+function show(){
+ const ref=$("ref").value,cur=+$("input").value,x=group[cur];
+ const deltas=group.map(r=>r.comparisons[clock][ref][0]),ordered=[...deltas].sort((a,b)=>a-b);
+ const buttons=group.map((r,i)=>{
+   const b=document.createElement("button"),v=deltas[i];
+   b.textContent=v===0?"0":(v>0?"+":"")+v.toFixed(1);
+   b.className=(i===cur?"active ":"")+(v< -1?"fast":v>1?"slow":"near");
+   b.title=title(r)+"　"+pct(v);b.setAttribute("aria-label",b.title);
+   b.setAttribute("aria-current",String(i===cur));
+   b.onclick=()=>{$("input").value=i;show();$("states").children[i].focus({preventScroll:true})};
+   return b;
+ });
+ $("states").replaceChildren(...buttons);
+ const n=ordered.length,med=(ordered[Math.floor(n/2)]+ordered[Math.floor((n-1)/2)])/2;
+ $("groupSummary").textContent="本组 "+n+" 项，D 相对 "+ref+" 的配对变化中位数为 "+pct(med)+"。绿色表示快 1% 以上（"+ordered.filter(d=>d< -1).length+" 项），橙色表示慢 1% 以上（"+ordered.filter(d=>d>1).length+" 项）。选择数字切换输入。";
+ const d=x.programs[x.picks.D],base=x.programs[x.picks[ref]],v=x.comparisons[clock][ref],plan=x.chosen.D;
+ $("title").textContent=title(x);
+ $("mode").textContent=({width:"允许改列宽",rows:"同列宽",fixed:"相同分块",hidden:"单次启动"})[x.kind];
+ $("kpi").innerHTML=metric("D 相对 "+ref,pct(v[0]),"两次分别为 "+pct(v[1])+"、"+pct(v[2]),tone(v[0]))+
+   metric("D 的"+(clock?"主机":"设备")+"耗时",us(d.us[clock])+" μs",ref+" 为 "+us(base.us[clock])+" μs")+
+   metric("D 的 UB 跨度",fmt(d.peak)+" B","剩余 "+fmt(data.budget-d.peak)+" B");
+ const same=plan.reason==="fit",pressure=plan.reason==="pressure";
+ const action=same?"原规划已满足预算，保留生成代码。":(pressure?"原规划超限，":"原规划未超限，循环内的广播通过筛选，")+"采用"+route[plan.match]+"，减少 "+fmt(plan.base-d.peak)+" B。";
+ $("why").innerHTML="<strong>D 选择 "+d.tile+"。</strong>同一分块原占 "+fmt(plan.base)+" B。"+action+"该分块额外规划 "+plan.extra+" 次。";
+ $("readout").textContent="D 对 "+ref+" 的 95% 配对重采样区间为 ["+pct(v[3])+"，"+pct(v[4])+"]。"+(x.picks.D===x.picks[ref]?"两者使用同一份生成代码，直接共用采样。":"");
+ const letters=Object.keys(names);
+ table("choices",["策略","分块","UB 跨度 / B","耗时 / μs","采样 1","采样 2","选优采样 / μs","对照"],letters.map(k=>{
+   const p=x.programs[x.picks[k]];
+   return [k+"　"+names[k],p.tile,fmt(p.peak)+bar(p.peak,data.budget),us(p.us[clock]),us(p.samples[2*clock]),us(p.samples[2*clock+1]),us(p.pilot),k==="D"?"当前方案":'<button aria-pressed="'+(k===ref)+'" aria-label="对比策略 '+k+'">'+(k===ref?"已选":"对比")+'</button>'];
+ }),letters.map(k=>k==="D"?"picked":"pickable"));
+ Array.from($("choices").tBodies[0].rows).forEach((r,i)=>{if(letters[i]!=="D")r.onclick=()=>{$("ref").value=letters[i];show()}});
+ $("sampleNote").textContent="选优采样单独进行，表中该列始终为设备时间。按另两次设备采样事后取最短值，候选的最短时间为 "+us(x.programs[x.best].us[0])+" μs，D 与其相差 "+pct(x.gap)+"。";
+ table("attempts",["候选顺序","A","B","C","D"],x.route.map(([t,...bytes])=>[t,...bytes.map(n=>tag(fmt(n),n>data.budget?"bad":""))]));
+ const entries=Object.entries(x.programs).sort((a,b)=>a[1].us[0]-b[1].us[0]);
+ $("programTitle").textContent="全部 "+entries.length+" 个可运行程序";
+ const wide=x.kind==="width";
+ $("widthNote").textContent=wide?"改变列宽可能改变归约顺序。末两列列出相对 D 的 INT8 不同元素数和行缩放不同数，按 101 个种子累计。":"相同列宽的各程序在 101 个种子下输出逐字节一致。";
+ table("programs",["分块","选中","UB / B","块数","融合乘法","设备 / μs","选优 / μs","代码摘要",...(wide?["INT8 变化","行缩放变化"]:[])],entries.map(([id,p])=>[
+  p.tile,letters.filter(k=>x.picks[k]===id).join(" ")||"—",fmt(p.peak),p.blocks,p.fused,us(p.us[0]),us(p.pilot),"<code>"+p.source+"</code>",...(wide?p.numbers.slice(0,2).map(fmt):[])]),entries.map(([id])=>id===x.picks.D?"picked":""));
+ $("coverage").textContent="共 "+data.items.length+" 个输入，"+data.count+" 个分块，统一预算 "+fmt(data.budget)+" B。A、B、C、D 各可容纳 "+data.fits.join("、")+" 个分块。";
+}
+$("suite").onchange=fill;$("input").onchange=$("ref").onchange=show;
+for(const [i,id] of ["device","host"].entries())$(id).onclick=()=>{
+ clock=i;$("device").setAttribute("aria-pressed",!i);$("host").setAttribute("aria-pressed",!!i);show()
+};
+function jumpTo(n){
+ $("step").value=n;renderMemory()
+}
+function renderMemory(){
+ const width=+$("gelu").value,g=data.gelu[width],limit=g.peaks[0],budget=g.peaks[1],count=g.ops.length;
+ $("step").max=count;
+ const i=+$("step").value,[,op,mask]=g.ops[i-1],edge=g.edges[i];
+ $("memoryStory").textContent="原模型用 "+fmt(limit)+" B 存储这一分块。把预算收紧到 "+fmt(budget)+" B 时，控制器让六对变量共用地址。硬件原生预算下保留原规划。";
+ const pos=k=>920*k/(count-1),y=t=>98-96*t/limit;
+ const paths=g.used.map((usage,b)=>'<polyline fill="none" stroke="'+(b?"#00796c":"#365c99")+'" stroke-width="2.8" vector-effect="non-scaling-stroke" points="'+usage.map((value,k)=>pos(k)+","+y(value)).join(" ")+'"/>').join("");
+ $("plot").innerHTML='<path d="M0 '+y(budget)+' H920" stroke="#9c4323" stroke-dasharray="4 4"/>'+paths+'<path d="M'+pos(i-1)+' 0 V100" stroke="#162b36" stroke-width="2"/>';
+ $("plot").onclick=e=>jumpTo(1+Math.round((e.clientX-$("plot").getBoundingClientRect().left)*(count-1)/$("plot").getBoundingClientRect().width));
+ $("back").disabled=i===1;$("forward").disabled=i===count;
+ $("jump").replaceChildren(...[[4,"转换下限"],[6,"偏置相加"],[13,"覆盖右输入"],[20,"最终除法"]].map(([n,text])=>{
+  const b=document.createElement("button");b.onclick=()=>jumpTo(n);b.textContent=text;b.setAttribute("aria-pressed",i===n);return b
+ }));
+ $("stepTitle").textContent="第 "+i+" / "+count+" 条　"+op;
+ $("change").textContent="当前少占 "+fmt(g.used[0][i-1]-g.used[1][i-1])+" B";
+ const vars=m=>Object.keys(mask).filter(k=>mask[k]&m).join("、")||"无";
+ let note="读取 "+vars(1)+"，写入 "+vars(2)+"。";
+ if(op==="pipe_barrier")note="全流水屏障。此前异步读写须完成，仍需使用的值继续保留。";
+ if(i===4)note+="输入、偏置和转换结果必须同时存活，共 "+fmt(budget)+" B。当前规则不能覆盖这条类型转换的源地址。";
+ if(edge)note+=edge[0]+" 在这里被最后一次读取，"+edge[1]+" 第一次被写入。";
+ $("stepNote").textContent=note;
+ $("axis").innerHTML=Array.from({length:7},(_,k)=>"<span>"+fmt(k*limit/6)+"</span>").join("");
+ for(const [j,addr] of [g.old,g.new].entries()){
+  const slots=new Map();
+  for(const [name,[a,b]] of Object.entries(g.ranges)){
+   if(i<a||i>b)continue;
+   const [start,size]=addr[name];
+   if(!slots.has(start))slots.set(start,[size,[]]);
+   slots.get(start)[1].push(name)
+  }
+  const row=$(j?"after":"before");
+  row.innerHTML="<i></i>";
+  for(const [start,[size,keys]] of slots){
+   const b=document.createElement("b");
+   b.textContent=keys.join(" → ");
+   if(start<budget&&start+size>budget)b.style.paddingRight="9%";
+   b.title=b.textContent+"　"+fmt(start)+"–"+fmt(start+size)+" B";
+   b.className=keys.length>1?"overlap":j?"new":"old";
+   b.style.left=start/limit*100+"%";b.style.width=size/limit*100+"%";
+   row.append(b)
+  }
+  $(j?"optStats":"baseStats").textContent=(j?"同址复用":"第三轮")+"　当前存活 "+fmt(g.used[j][i-1])+" B，整段跨度 "+fmt(g.peaks[j])+" B。";
+ }
+ const edges=Object.entries(g.edges);
+ table("edges",["语句","运算","最后读取","首次写入","共用偏移 / B"],edges.map(([step,[a,b]])=>[
+ '<button aria-label="跳转到第 '+step+' 条语句">'+step+'</button>',g.ops[step-1][1],a,b,fmt(g.new[a][0])]),edges.map(([s])=>+s===i?"picked":""));
+ Array.from($("edges").querySelectorAll("button")).forEach((b,k)=>b.onclick=()=>jumpTo(+edges[k][0]));
+ $("bertStats").hidden=!data.bert;
+ if(data.bert){
+  const r=data.bert;
+  $("bertStats").innerHTML="<h2>完整 BERT-Tiny 与局部收益</h2><p>按 5120 B 的实验预算，A 在编码层用 256 列，D 保留 512 列。采集两层编码器的真实输入后，单独测得 GELU 配对耗时变化中位数为 <strong>"+pct(r.encoder)+"</strong>。完整模型按请求测得 <strong>"+pct(r.model)+"</strong>，相同程序对照的中位数为 "+pct(r.echo)+"。</p><p>全部 "+r.n+" 个自然段的六种设备配置输出逐字节一致。其中 "+r.top+" 个样本的首选词与 CPU FP32 一致。该预算为实验限制，真实板卡的原生 UB 预算为 "+fmt(data.budget)+" B。</p>";
+ }
+}
+$("step").oninput=$("gelu").onchange=renderMemory;
+$("back").onclick=()=>jumpTo(+$("step").value-1);$("forward").onclick=()=>jumpTo(+$("step").value+1);
+fill();
+</script>
+</html>

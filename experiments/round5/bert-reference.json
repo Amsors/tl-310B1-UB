@@ -1,0 +1,10 @@
+{
+  "source": "ub02/bert-full.jsonl",
+  "sha256": "690f7f3ee35615162ec4797f5540466066d61ee9bc6b466b9d5232f4a940fba7",
+  "cases": 2067,
+  "policies": {
+    "linear": "78ead4044c2b1fac0a8f3a42a967fdaebb2ca4a7186dcc087e2470fafa8f55f1",
+    "inplace": "78ead4044c2b1fac0a8f3a42a967fdaebb2ca4a7186dcc087e2470fafa8f55f1",
+    "inplace@5120": "78ead4044c2b1fac0a8f3a42a967fdaebb2ca4a7186dcc087e2470fafa8f55f1"
+  }
+}

@@ -64,6 +64,18 @@ UB（Unified Buffer）是向量计算使用的片上缓冲区。规划器要决�
 - 融合量化、LSTM 和 RMSNorm 共 3737 组输入在保持归约顺序的板端对照中逐字节一致。三项新优化默认关闭。还修复了 M300 连续 FP32 短拷贝丢失尾部的问题，切换模板时请使用新 JIT 缓存。
 - 用 `python -S experiments/scripts/audit_round4.py --all` 可以离线核对第四轮的地址、输出摘要、编译开销、设备计时、分块选择和交互页。
 
+## 第五轮 · 按 UB 压力选择改写和分块
+
+[第五轮报告](experiments/ROUND5.md) · [交互查看分块、地址和 BERT-Tiny](experiments/round5/explore.html) · [编译器设计](experiments/round5/pass-design.md) · [原始记录与复跑](experiments/round5/README.md)
+
+- 在 M300 的 [AscendMemoryPlanning](tilelang-ascend/src/transform/ascend_memory_planning.cc) 中增加可选控制器。[入口](tilelang-ascend/tilelang/engine/ascend_ub.py) `m300_ub_policy("capacity")` 仅在预算不足时启动额外改写。`m300_ub_policy("balanced")` 还会筛选循环内广播，并在需要时尝试受保护的末次读取同址复用。原有默认策略不变。
+- 在 48 个新输入的 100 个分块中，第三轮可容纳 79 个，第四轮全开和两种控制器均可容纳 92 个。另在 227 个原本可行的旧算例上，`balanced` 将第四轮的额外地址规划由 165 次减至 6 次，规划耗时按输入取中位数下降 5.91%，合计下降 27.94%。
+- 在保持归约顺序的 42 个输入上，`balanced` 相对第四轮全开的设备耗时中位数下降 **2.22%**。相对第三轮，21 个程序相同，20 个两次都更快，1 个慢了 2.82%。4242 组输入与种子组合中，设备版本逐字节一致。另 6 个可变列宽的输入需显式允许改变数值顺序。
+- [32 个补充输入](experiments/round5/split-protocol.md)把定义拆分与后续乘法融合分开计时。主批次曾观察到只拆分广播定义有益。独立验证中，未通过筛选的 16 项只有 11 项两次均快，还有 3 项回退超过 1%。据此保留原判据。
+- BERT-Tiny 编码器的偏置加 GELU 可在六个读写交接点复用中间值。单行 512 列的跨度从 6144 B 降至 5120 B。另测显式合并 32 行的版本，在默认预算 196352 B 下把整块需求从 196608 B 降到 163840 B，代价是两层合计预存 128 KiB 扩展偏置。
+- 同一多行接口下，相比第三轮退回每块 16 行，`balanced` 允许每块处理 32 行，GELU 设备时间中位数下降 **27.56%**。2077 组完整设备输出与原模型相同。11 个整模型请求的配对时间变化中位数为 −0.04%，未观察到稳定的额外整模型加速。
+- [修复 JIT 适配器修改共享下标的问题](experiments/round5/cache.md)。可用 `python -S experiments/scripts/audit_round5.py --all` 离线重建各组数据和配对比较，核对 239070 条设备任务。
+
 ## 编译器入口
 
 - [`AscendMemoryPlanning`](tilelang-ascend/src/transform/ascend_memory_planning.cc) 负责分配片上缓冲地址。原有自动规划已修正同一时刻首次使用的缓冲区排序。可用 `tl.ascend_ub_strategy` 选择优先复用、紧凑装箱、限次搜索或受限原地合并，详见 [UB 实验记录](experiments/README.md)。

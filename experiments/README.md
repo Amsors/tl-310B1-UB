@@ -1,5 +1,7 @@
 # Ascend 310B1 的 UB 静态规划实验
 
+[第五轮报告](ROUND5.md)研究编译器何时保留原程序、何时改写，以及如何在原生预算下利用最后一次读取合并 BERT-Tiny 的中间缓冲区。[交互实验页](round5/explore.html)可比较分块、查看地址交接并对照模型与算子的耗时。[复核指南](round5/README.md)给出无板卡检查和设备复跑方法。
+
 [第四轮报告](ROUND4.md)和[交互实验页](round4/explore.html)展示如何利用完整定义消除广播矩阵、拆分 LSTM 临时变量，并用设备计时校准融合量化的分块选择。
 
 本文保留首轮记录。[第三轮报告](ROUND3.md)记录了自动拆分 UB 临时变量的编译实现与设备验证。BERT-Tiny、ResNet-18、循环内复用和自动分块见[第二轮报告](ROUND2.md)。后续的[课程选题调研](research/README.md)比较了[主线存储规划](research/tilelang-main-66134e0e.md)与本地实现，并提供临时缓冲区拆分的静态对照和复核方法。

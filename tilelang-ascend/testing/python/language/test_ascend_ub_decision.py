@@ -238,3 +238,67 @@ def test_unsafe_configuration_does_not_activate_controller(field):
     result = run(mod, **flags)
     assert USE not in result.attrs
     equal_program(result, run(mod, None, **flags))
+
+
+@pytest.mark.parametrize("width", [64, 128, 256])
+def test_last_use_interference_on_straight_line_graphs(width):
+    """Replay storage as value identities, independent of the compiler lifetime map."""
+    import random
+    from itertools import combinations
+
+    rng = random.Random(5100 + width)
+    improved = 0
+    for trial in range(32):
+        vectors = [_tile(f"v{i}", width) for i in range(18)]
+        # Model the first two buffers as distinct live-ins. The first instruction
+        # makes both live, and subsequent operations can refer back to either one.
+        code = [_mul(vectors[2], vectors[0], vectors[1], count=width)]
+        access = {2: (0, 1)}
+        allowed = {}
+        for i in range(3, len(vectors)):
+            op = rng.choice(("add", "div", "mul", "muls", "adds", "exp"))
+            fence = rng.choice(("ALL", "ALL", "ALL", "V", None))
+            if fence:
+                code.append(_op("pipe_barrier", fence))
+            sources = [i - 1]
+            if op in ("add", "div", "mul"):
+                sources.append(rng.randrange(i))
+                rng.shuffle(sources)
+            args = [vectors[i].access_ptr("w"), *[vectors[j].access_ptr("r") for j in sources]]
+            if op in ("adds", "muls"):
+                args.append(tir.const(0.25, "float32"))
+            code.append(_op(op, *args, width))
+            access[i] = tuple(sources)
+            if fence == "ALL" and op != "adds" and len(set(sources)) == len(sources):
+                allowed[i] = sources[1 if op == "mul" else 0]
+
+        module = _module(vectors, code)
+        base, candidate = run(module, None), run(module, "coalesce")
+        tvm.ir.assert_structural_equal(base.body, candidate.body)
+        span = int(candidate.attrs[SPAN])
+        assert span <= int(base.attrs[SPAN])
+        # A legal candidate can still lose to a different peak elsewhere.
+        if span == int(base.attrs[SPAN]):
+            equal_program(candidate, base)
+        else:
+            improved += 1
+            equal_program(run(module, **{"tl.ascend_ub_budget": span}), candidate)
+        offsets = {int(v.name[1:]): int(x) for v, x in candidate.attrs["address_map"].items()}
+        assert set(offsets) == set(range(len(vectors)))
+        assert all(x >= 0 and x % 32 == 0 and x + 4 * width <= span for x in offsets.values())
+        last = {i: max([i, *[j for j, src in access.items() if i in src]]) for i in offsets}
+        merged = 0
+        for x, y in combinations(sorted(offsets), 2):
+            if last[x] < y or abs(offsets[x] - offsets[y]) >= 4 * width:
+                continue
+            assert last[x] == y and offsets[x] == offsets[y] and allowed.get(y) == x, (trial, x, y)
+            merged += 1
+        assert merged == int(candidate.attrs[MERGED])
+        cells = {}
+        for i in range(len(vectors)):
+            for src in access.get(i, ()):
+                start = offsets[src]
+                assert all(cells[b] == src for b in range(start, start + 4 * width, 32))
+            for b in range(offsets[i], offsets[i] + 4 * width, 32):
+                cells[b] = i
+    assert 0 < improved < 32
