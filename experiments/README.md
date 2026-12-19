@@ -1,5 +1,7 @@
 # Ascend 310B1 的 UB 静态规划实验
 
+[第四轮报告](ROUND4.md)和[交互实验页](round4/explore.html)展示如何利用完整定义消除广播矩阵、拆分 LSTM 临时变量，并用设备计时校准融合量化的分块选择。
+
 本文保留首轮记录。[第三轮报告](ROUND3.md)记录了自动拆分 UB 临时变量的编译实现与设备验证。BERT-Tiny、ResNet-18、循环内复用和自动分块见[第二轮报告](ROUND2.md)。后续的[课程选题调研](research/README.md)比较了[主线存储规划](research/tilelang-main-66134e0e.md)与本地实现，并提供临时缓冲区拆分的静态对照和复核方法。
 
 实验于 2026 年 12 月 17 日在 OrangePi AIpro 20T（Ascend 310B1，M300）上进行，使用 CANN 9.0.0、PyTorch 2.6.0、torch_npu 2.6.0。基线为本仓库的 `75784a76`，首轮归档中的旧编号为 `9aca783d`。本次用相同 TVM 源码树的已有共享库，重新编译本仓库的 TileLang。板上 `npu-smi` 在实验前后均显示 `Alarm`，此前的[环境说明](../ascend310b/docs/01-环境说明.md)也记录了该现象。完整构建流程见[板端复跑指南](../REPRODUCE.md)。

@@ -48,7 +48,7 @@ def fused(m: int, n: int, width: int):
 @tilelang.jit(out_idx=[], pass_configs=FUSED.pass_configs)
 def batched(m: int, n: int, width: int, rows: int):
     """Vary the number of independent records and keep the reduction order."""
-    assert rows in (16, 32, 64) and m % rows == 0 and n % width == 0
+    assert rows in (16, 32, 64, 128) and m % rows == 0 and n % width == 0
     prim = FUSED._kernel_impl.__wrapped__(m, n, m, n, rows, width, 1e-6, "float16")
     return quant.single_vector(prim)
 

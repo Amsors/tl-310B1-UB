@@ -52,6 +52,18 @@ UB（Unified Buffer）是向量计算使用的片上缓冲区。规划器要决�
 - [分块对照](experiments/ROUND3.md#阶段五--拆开地址以后怎样使用多出来的空间)采用原广播实现。相对原方案，拆分后保留归约宽度、增加行数让 6 个形状的设备耗时降低 0.57% 至 1.43%，输出逐字节相同。直接加宽时 8 个形状都变慢。
 - [独立的广播优化](experiments/round3/broadcast.md)将满足条件的 FP32 广播改为按行复制或填充。保持原分块和地址，9 个融合量化形状的设备耗时下降 **71.88% 至 92.06%**。可在[交互式耗时对照](experiments/round3/latency.html)中分别查看广播、拆分和分块的影响。
 
+## 第四轮 · 消除广播矩阵并按代价选择分块
+
+[第四轮报告](experiments/ROUND4.md) · [交互查看活跃区间和耗时](experiments/round4/explore.html) · [改写条件](experiments/round4/pass-design.md) · [编译器实现](tilelang-ascend/src/transform/common/ascend_ub_broadcast_fusion.h)
+
+- 第三轮已经把 16×2048 融合量化的 UB 地址跨度压到当时的活跃下界 187040 B。保持 16×1024 分块，证明广播完整覆盖后降至 170656 B，再让乘法直接读取紧凑向量，降至 149504 B。
+- LSTM 向量阶段通过拆分逐元素定义把地址跨度从 40H 降到 32H 字节。原始 248 组样本中，满足预算的配置从 227 个增加到 233 个，新增四个融合量化和两个 LSTM 配置。
+- H 为 5120、6080 的 LSTM 由半行改为整行后，和第三轮相同输入、相同接口的单次启动对照相比，四组设备耗时下降 **14.03% 至 24.73%**。原本能运行整行的较小形状没有稳定提速。
+- [按工作量排列量化分块](experiments/scripts/select_round4.py)，再由编译器验证容量。6 个独立输入有 5 个选中实测候选中最快的分块。和同样选块的第三轮相比，轴 0 融合在其中 5 个输入上缩短设备时间 1.43% 到 7.09%，另一个输入的收益无法确认。改变列宽会改变归约次序。
+- 73 个原模型特化没有命中新增改写。[显式插入动态量化](experiments/scripts/qwen_round4.py)后，Qwen2.5 和 Qwen3.5 共 48 层的两种量化路径逐层一致，末 8 个位置的 logits 也逐字节一致。仅量化算子在 NPU 上执行，未测整模型加速。
+- 融合量化、LSTM 和 RMSNorm 共 3737 组输入在保持归约顺序的板端对照中逐字节一致。三项新优化默认关闭。还修复了 M300 连续 FP32 短拷贝丢失尾部的问题，切换模板时请使用新 JIT 缓存。
+- 用 `python -S experiments/scripts/audit_round4.py --all` 可以离线核对第四轮的地址、输出摘要、编译开销、设备计时、分块选择和交互页。
+
 ## 编译器入口
 
 - [`AscendMemoryPlanning`](tilelang-ascend/src/transform/ascend_memory_planning.cc) 负责分配片上缓冲地址。原有自动规划已修正同一时刻首次使用的缓冲区排序。可用 `tl.ascend_ub_strategy` 选择优先复用、紧凑装箱、限次搜索或受限原地合并，详见 [UB 实验记录](experiments/README.md)。

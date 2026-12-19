@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>一块 UB 能放下什么？ · 310B1 编译实验</title>
+<style>
+:root{color-scheme:light;--ink:#132f3c;--grey:#526976;--accent:#006d62;--blue:#3450a0;--gold:#ae4f21;--line:#d4dfdf;--card:#fff;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
+*{box-sizing:border-box}body{margin:0;color:var(--ink);background:#f3f6f5;font:15px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif}
+main{max-width:1176px;margin:auto;padding:32px 24px 48px}button,input,select{font:inherit;color:inherit;cursor:pointer}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(28px,4vw,44px);line-height:1.25;margin:8px 0}h2{font-size:22px}h3{font-size:16px}
+header,.toolbar,.metric,.legend,.line,.controls{display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between}
+header{margin-bottom:28px}.eyebrow,.number{color:var(--accent);font:700 13px/1.6 var(--mono);letter-spacing:1px}
+header>aside{padding-left:18px;border-left:2px solid #88bbb2}aside b{display:block;font:700 27px var(--mono);margin-bottom:5px}
+small,.caption,footer{font-size:13px;color:var(--grey)}section{padding:24px;margin-bottom:20px;border:1px solid var(--line);border-radius:14px;background:var(--card)}
+select,button{border:1px solid #b4c5c7;border-radius:7px;padding:6px 10px;background:white;font-size:14px}button:hover,select:hover{border-color:var(--accent)}
+button:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #ffbb75;outline-offset:2px}
+.controls,.legend{justify-content:flex-start;gap:6px}.controls label{color:var(--grey);font-size:13px;margin-left:8px}
+.metric{display:grid;grid-template-columns:repeat(4,1fr);margin:21px 0;padding:15px 0;border-block:1px solid var(--line)}
+.metric strong{display:block;font:600 clamp(17px,2.15vw,25px)/1.4 var(--mono);letter-spacing:-.5px}.metric div:first-child strong{color:var(--accent)}
+#legend{margin-bottom:8px}.legend{gap:16px;font-size:13px;color:var(--grey)}.legend span:before{content:"";display:inline-block;width:11px;height:11px;border-radius:2px;margin-right:6px;background:var(--mark);vertical-align:-1px}
+.key{margin-left:auto}.chart-wrap{overflow:auto}svg{width:100%;min-width:680px;height:auto;display:block}svg text{fill:var(--grey);font:12px var(--mono)}
+#blocks rect{cursor:pointer}#blocks rect:hover{stroke:#122e3b;stroke-width:2px}#blocks text{pointer-events:none;fill:white;font-size:12px}
+#cursor{pointer-events:none}#cursor line{stroke:#112e35;stroke-width:2;stroke-dasharray:4 3}
+.steps{display:grid;grid-template-columns:auto minmax(100px,1fr) auto auto;gap:8px;align-items:center;margin-top:8px}
+.steps input{width:100%;accent-color:var(--accent)}.steps button{padding:4px 11px}
+.actions{display:flex;gap:6px;flex-wrap:wrap}
+.detail{margin:16px 0 8px;background:#f4f8f7;border-radius:9px;padding:14px 16px}
+#op{font:600 15px/1.65 var(--mono);overflow-wrap:anywhere}#active{margin-top:8px;display:flex;flex-wrap:wrap;gap:6px}
+#active button{font:13px/1.5 var(--mono);border:1px solid #c6d7d6;padding:3px 8px;overflow-wrap:anywhere;max-width:100%}
+#active button[aria-pressed=true]{background:#173d4b;color:white}#range{margin-top:7px;min-height:21px;font-size:13px;color:#315062;overflow-wrap:anywhere}
+.explain{margin-top:12px}.toolbar+p{margin-top:9px}.scroll{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px;white-space:nowrap;margin-top:10px;text-align:right;font-variant-numeric:tabular-nums}
+th,td{padding:8px 10px;border-bottom:1px solid #e4ebeb}th{font-weight:500;color:var(--grey);background:#f4f8f7}td:first-child,th:first-child,td:last-child,th:last-child{text-align:left}
+.bar{width:33%;min-width:118px}.track{background:#edf1f2;display:flex;height:12px;border-radius:2px;overflow:hidden}.track i{background:var(--accent)}.old .track i{background:var(--blue)}
+.new td:first-child{color:var(--accent)}.old td:first-child{color:var(--blue)}tr.best{font-weight:bold;background:#f3f9f5}.flag{font-size:12px;color:#284150}
+#diff,#penalty,#gain{padding:13px 16px;border-left:3px solid var(--accent);background:#eff7f5;margin:18px 0 12px}footer{padding:0 8px}footer a{color:var(--accent)}
+@media(max-width:750px){main{padding:18px 10px}section{padding:15px 12px}.metric{grid-template-columns:1fr 1fr}.key{margin:0}.legend{gap:8px}.controls label{margin-left:0}
+.controls{display:grid;grid-template-columns:auto 1fr;width:100%}header>aside{padding-left:0;border:none}aside b{font-size:20px;display:inline}aside small{margin-left:9px}.steps button{padding:5px 9px}.detail{padding:12px}.line{gap:3px}#op{font-size:14px}}
+@media(max-width:600px){.steps{grid-template-columns:auto minmax(80px,1fr) auto}.actions{grid-column:1/-1}.actions button{flex:1}}
+@media(max-width:750px){
+ .key::after{content:"，可左右滑动查看图中各段"}
+ table,tbody{display:block;white-space:normal}thead{position:absolute;clip-path:inset(50%);height:1px;width:1px;overflow:hidden}
+ table{font-size:13px}tbody tr{display:grid;grid-template-columns:1.12fr 1fr auto;column-gap:6px;
+  align-items:center;border-top:1px solid #dce7e6;padding:8px 5px}
+ td{padding:1px 0;border:none}td:nth-child(2){text-align:center}td:nth-child(3){color:var(--grey)}
+ td:nth-child(3)::after{content:" B"}td:nth-child(5)::after{content:" μs"}
+ .bar{grid-column:1/3;width:auto;min-width:0}.track{height:8px;margin-right:4px}
+ td.flag{grid-column:1/-1;white-space:normal;color:var(--grey)}td.flag:empty{display:none}
+ #stages tr:not(:first-child) .flag::before{content:"相对上一步 "}
+ #widths td:first-child::after{content:" 列"}#widths td:nth-child(2)::after{content:" 行"}
+ #lstmTimes tr:not(:first-child) .flag::before{content:"相对第三轮半行 "}
+}
+</style>
+<main>
+<header>
+ <div><div class="eyebrow">TILELANG · ASCEND 310B1 / 04</div>
+ <h1>一块 UB 能放下什么？</h1>
+ <p>从一条指令的读写关系，追踪到片上地址和实测耗时。</p></div>
+ <aside><b id="coverage"></b><small>原始示例中满足预算的配置数</small></aside>
+</header>
+<section>
+ <div class="toolbar"><h2><span class="number">01</span>　临时变量的活跃区间</h2>
+ <div class="controls"><label for="family">算子</label><select id="family">
+ <option value="quant_norm">融合量化 · 16 × 2048</option><option value="lstm">LSTM 向量阶段 · H = 4096</option>
+ <option value="rms">RMSNorm · 64 × 1024</option></select><label for="arm">改写</label><select id="arm"></select></div></div>
+ <p id="context" class="caption"></p>
+ <div class="metric">
+  <div><small>地址跨度 / B</small><strong id="peak"></strong></div>
+  <div><small>相比第三轮节省 / B</small><strong id="saving"></strong></div>
+  <div><small>同时活跃下界 / B</small><strong id="live"></strong></div>
+  <div><small>同分块设备耗时 / μs</small><strong id="latency"></strong></div>
+ </div>
+ <div id="legend" class="legend">
+  <span style="--mark:#147b71">普通缓冲区</span><span style="--mark:#435ca4">拆出的版本</span><span style="--mark:#b65221">广播结果</span>
+  <small class="key">横轴为静态指令序号，纵轴为 UB 字节地址</small>
+ </div>
+ <div class="chart-wrap">
+  <svg id="plot" viewBox="0 0 1040 320" role="img" aria-label="每个矩形表示一段地址在一段指令期间被占用">
+   <g id="grid"></g><g id="blocks"></g><g id="cursor"></g>
+  </svg>
+ </div>
+ <div class="steps">
+  <button id="prev" aria-label="上一条指令">←</button><input type="range" id="step" min="1" value="1" aria-label="指令序号"><button id="next" aria-label="下一条指令">→</button>
+  <div class="actions"><button id="event">下一处广播</button><button id="jump">定位峰值</button></div>
+ </div>
+ <div class="detail" aria-live="polite">
+  <div class="line"><div id="op"></div><span id="usage"></span></div>
+  <div id="active"></div><p id="range"></p>
+ </div>
+ <p class="caption">点选矩形或变量名查看精确地址。横向重叠的矩形不能占用同一段地址。循环体按静态指令展示一次，回边对存活区间的影响已计入。</p>
+ <p class="explain" id="why"></p>
+</section>
+<section>
+ <h2><span class="number">02</span>　拆开看每一步的收益</h2>
+ <p>校准输入为 128 × 4096。每一行只改一个因素。缩窄列块会改变归约次序，后两步保持列宽。</p>
+ <div class="scroll"><table>
+ <thead><tr><th>本步改动</th><th>行 × 列</th><th>UB / B</th><th class="bar">设备耗时</th><th>μs</th><th>相对上一步</th></tr></thead>
+ <tbody id="stages"></tbody></table></div>
+ <p class="caption">百分比按同一轮的耗时配对，再取中位数。标量与向量流水线可能重叠，详见实验报告。</p>
+</section>
+<section id="time">
+ <div class="toolbar"><h2><span class="number">03</span>　其他输入上的分块选择</h2>
+ <div class="controls"><label for="shape">输入</label><select id="shape"></select><label for="run">测量</label><select id="run"><option value="0">两次汇总</option><option value="1">第一次</option><option value="2">第二次</option></select></div></div>
+ <p>融合量化在每种策略和列宽下取网格中能放下的最大行数。越短越快，粗体标出当前表格中最快的一项。</p>
+ <div class="scroll"><table>
+ <thead><tr><th>策略</th><th>行 × 列</th><th>UB / B</th><th class="bar">设备耗时</th><th>μs</th><th>选择依据</th></tr></thead>
+ <tbody id="results"></tbody></table></div>
+ <div id="diff"></div>
+ <p class="caption">原规则固定 16 行，取不超过 1024、能整除列数的最大 64 倍数。代价模型只使用 128 × 4096 的校准数据，先按工作量排序，再由编译器检查 UB。六个输入的耗时均未参与拟合。选择标签在两次测量中保持不变。</p>
+</section>
+<section>
+ <div class="toolbar"><h2><span class="number">04</span>　列宽偏好能纠正偏差吗？</h2>
+ <div class="controls"><label for="follow">补充输入</label><select id="follow"></select>
+ <label for="policy">编译策略</label><select id="policy"><option value="axis0">融合轴 0</option><option value="r3">第三轮</option></select></div></div>
+ <p>在 128 × 1920 上发现偏差后，另取八组输入，固定行块，保留原模型系数。这里按列宽排列，粗体标出当前策略的最快值。</p>
+ <div class="scroll"><table>
+ <thead><tr><th>列宽</th><th>行数</th><th>UB / B</th><th class="bar">设备耗时</th><th>μs</th><th>选择依据</th></tr></thead>
+ <tbody id="widths"></tbody></table></div>
+ <div id="penalty"></div>
+ <p class="caption">每种偏好先尝试满足条件的列宽，组内仍按原分数排序。没有符合偏好的列宽时保留原选择。改变列宽可能改变归约舍入。</p>
+</section>
+<section>
+ <div class="toolbar"><h2><span class="number">05</span>　LSTM 何时能处理整行？</h2>
+ <div class="controls"><label for="hidden">向量阶段</label><select id="hidden"></select></div></div>
+ <p id="capacity"></p>
+ <div class="scroll"><table>
+ <thead><tr><th>实现</th><th>物理块数</th><th>UB / B</th><th class="bar">设备耗时</th><th>μs</th><th>相对第三轮半行</th></tr></thead>
+ <tbody id="lstmTimes"></tbody></table></div>
+ <div id="gain"></div>
+ <p class="caption">16 行，三种实现的接口和数据布局相同，均只启动一次。半行版本沿列一分为二。每个形状 101 组输入，逐字节检查 8 项输出。这里只测向量阶段。</p>
+</section>
+<footer>预算为 196,352 B。设备耗时来自 msprof 的 AI Core 任务，按每轮三个加载实例的中位数汇总，未包含 JIT 和主机调度。板卡状态和实验限制见<a href="../ROUND4.md">实验报告</a> · <a href="pass-design.md">改写条件</a></footer>
+</main>
+<script>
+"use strict";
+const data = /*data*/null;
+const $=id=>document.getElementById(id);
+const fmt=x=>x.toLocaleString("en-US"), us=x=>x.toLocaleString("en-US",{maximumFractionDigits:2,minimumFractionDigits:2});
+const names={r3:"第三轮",broadcast:"仅拆分广播定义",axis0:"拆分 + 融合轴 0",axis1:"拆分 + 融合轴 1",both:"两轴均融合",point:"拆分逐元素定义"};
+const hints={
+ quant_norm:"16 × 1024 分块，每个向量块处理 8 行，每次扫描包含两次列迭代。两轴分别广播列权重和行缩放因子。",
+ lstm:"FP16 输入，16 行，每行独立。这里展示门控计算的向量阶段，包含 8 个输出。",
+ rms:"FP16 输入。32 行分块，循环外计算每行缩放因子，循环内用两条原地乘法处理数据。"
+};
+const explain={
+ r3:"旧地址在多次定义之间仍被保留。切换改写方式，可以看到峰值所在的指令和占用发生了什么变化。",
+ broadcast:"第二次广播完全覆盖 gamma_bc。两个定义可以分别选址，47 条静态指令全部保留。",
+ axis0:"两处乘法直接读取紧凑的列权重，省掉 gamma_bc。仍保留按行缩放用的 combined_tile。",
+ axis1:"消除 combined_tile 后，峰值仍由另一处指令决定。删除一次广播不一定降低地址跨度。",
+ both:"两种广播结果都已消除。对比只融合轴 0 的结果，地址跨度持平，可以单独观察运行时间变化。",
+ point:"sc3、sc4、sc5 各次独立的定义获得了 19 个新名字，允许在不同地址复用空间。静态指令数保持 136 条。"
+};
+const svg=(el,type,attrs,text)=>{
+ const item=document.createElementNS("http://www.w3.org/2000/svg",type);
+ for(const [k,v] of Object.entries(attrs)) item.setAttribute(k,v);
+ if(text!==undefined)item.textContent=text;
+ el.append(item);return item;
+};
+let tr, selected="", n, peakStep, events;
+const left=83, width=940, bottom=286;
+const start=i=>left+width*(i-1)/n, active=(v,i)=>tr.ranges[v][0]<=i&&i<=tr.ranges[v][1];
+const color=v=>["gamma_bc","combined_tile","inv_rms_tile"].includes(tr.origins[v]||v)?"#b65221":tr.origins[v]?"#435ca4":"#147b71";
+function showStep(input){
+ const i=Math.max(1,Math.min(n,Number(input)));$("step").value=i;
+ const [phase,op,access]=tr.ops[i-1];
+ if(selected&&!active(selected,i))selected="";
+ const live=Object.keys(tr.buffers).filter(v=>active(v,i)).sort((a,b)=>tr.buffers[a][0]-tr.buffers[b][0]);
+ const reads={1:"读",2:"写",3:"读写"};
+ $("op").textContent=i+" / "+n+"   "+op+(phase?" · 循环 "+phase:"");
+ $("usage").textContent="存活 "+live.length+" 个 · "+fmt(tr.occupancy[i-1])+" B";
+ $("active").replaceChildren();
+ for(const v of live){
+  const btn=document.createElement("button");
+  btn.textContent=v+" "+(reads[access[v]]||"保留");btn.setAttribute("aria-pressed",v===selected);
+  btn.onclick=()=>{selected=selected===v?"":v;showStep(i)};$("active").append(btn);
+ }
+ if(selected){
+  const [a,b]=tr.buffers[selected], [p,q]=tr.ranges[selected];
+  $("range").textContent=selected+(tr.origins[selected]?" 来自 "+tr.origins[selected]:"")+"　地址 ["+fmt(a)+", "+fmt(a+b)+")　"+fmt(b)+" B　指令 "+p+"–"+q;
+ }else $("range").textContent="“保留”表示当前指令不访问此变量，后续指令仍可能使用它。";
+ $("cursor").replaceChildren();
+ const x=start(i+.5);
+ svg($("cursor"),"line",{x1:x,x2:x,y1:21,y2:bottom});
+ const pane=$("plot").parentElement, pos=x*$("plot").clientWidth/1040;
+ if(pos<pane.scrollLeft+12 || pos>pane.scrollLeft+pane.clientWidth-12)
+   pane.scrollLeft=pos-pane.clientWidth/2;
+ for(const rect of $("blocks").querySelectorAll("rect")){
+  const v=rect.dataset.var;
+  rect.setAttribute("opacity",selected&&v!==selected ? .33 : active(v,i)?1:.74);
+  rect.setAttribute("stroke",v===selected?"#192c40":"white");
+  rect.setAttribute("stroke-width",v===selected?2:.6);
+ }
+}
+function draw(){
+ const family=$("family").value, arm=$("arm").value, variants=data.traces[family];
+ tr=variants[arm];n=tr.ops.length;selected="";
+ events=tr.ops.flatMap(([,op,access],i)=>{
+  const relevant=family==="lstm" ? Object.keys(access).some(v=>/^sc[345]$/.test(tr.origins[v]||v)&&access[v]===2)
+                                : ["broadcast","m300_broadcast_mul"].includes(op);
+  return relevant?[i+1]:[];
+ });
+ $("event").textContent=family==="lstm"?"下一次临时写入":arm==="r3"||arm==="broadcast"?"下一处广播":"下一处广播或融合";
+ $("context").textContent=hints[family];$("step").max=n;
+ $("latency").textContent=tr.us===undefined?"未测":us(tr.us);
+ $("peak").textContent=fmt(tr.peak);$("saving").textContent=fmt(variants.r3.peak-tr.peak);$("live").textContent=fmt(tr.live);
+ $("why").textContent=family==="rms"?(arm==="both"?"循环外的一次广播和循环内的两次乘法合并为两次直接读取向量的乘法。此处同时活跃下界保持不变，地址跨度缩小了 64 B。":"循环外把缩放因子展开成 inv_rms_tile，循环内的两条乘法重复使用这个矩阵。"):explain[arm];
+ const grid=$("grid"),blocks=$("blocks");grid.replaceChildren();blocks.replaceChildren();
+ const top=family==="rms"?40960:data.budget, y=a=>bottom-258*a/top;
+ const tick=family==="rms"?8192:32768;
+ let ticks=[0,1,2,3,4].map(i=>i*tick).concat(top);
+ if(family!=="rms")ticks.splice(-1,0,5*tick);
+ for(const t of ticks){
+  svg(grid,"line",{x1:left,x2:left+width,y1:y(t),y2:y(t),stroke:"#d6e0df"});
+  svg(grid,"text",{x:left-10,y:y(t)+4,"text-anchor":"end"},fmt(t));
+ }
+ svg(grid,"text",{x:left,y:15},family==="rms"?"B  (放大显示)":"B");
+ for(let i=1;i<=n;i+=n>80?10:4)svg(grid,"text",{x:start(i+.5),y:308,"text-anchor":"middle"},i);
+ for(const [v,[a,b]] of Object.entries(tr.buffers)){
+  const [p,q]=tr.ranges[v], x=start(p), w=start(q+1)-x, h=y(a)-y(a+b);
+  const rect=svg(blocks,"rect",{"data-var":v,x,y:y(a+b),width:w,height:Math.max(.6,h),fill:color(v)});
+  rect.onclick=()=>{selected=v;showStep(p)};
+  svg(rect,"title",{},v+" · "+fmt(b)+" B · "+p+"–"+q);
+  if(h>=17 && w>v.length*7.3+7)svg(blocks,"text",{x:x+w/2,y:y(a+b)+h/2+4,"text-anchor":"middle"},v);
+ }
+ peakStep=tr.occupancy.indexOf(tr.live)+1;
+ showStep(peakStep);
+}
+function setFamily(){
+ const key=$("family").value;
+ $("arm").replaceChildren();
+ for(const v of Object.keys(data.traces[key])){
+  const label=v==="both"&&key==="rms"?"融合轴 1":names[v];
+  $("arm").add(new Option(label,v));
+ }
+ $("arm").value=key==="quant_norm"?"axis0":key==="lstm"?"point":"both";
+ draw();
+}
+function timingRow(target,kind,name,shape,size,value,limit,note){
+ const tr=document.createElement("tr");
+ tr.className=kind;
+ const cell=(text,cls="")=>{const td=document.createElement("td");td.className=cls;td.textContent=text;tr.append(td);return td};
+ cell(name);cell(shape);cell(fmt(size));
+ const track=document.createElement("div"),bar=document.createElement("i");
+ track.className="track";bar.style.width=(value*100/limit)+"%";track.append(bar);
+ cell("","bar").append(track);cell(us(value));cell(note,"flag");target.append(tr);
+}
+function stages(){
+ const labels=["第三轮原分块","缩窄列块","增加行数","融合轴 0"];
+ const max=Math.max(...Object.values(data.calibration).map(r=>r.us));
+ Object.entries(data.calibration).forEach(([k,r],i)=>{
+  const label=k.split("_")[1].replace("x"," × ");
+  const change=r.vs_previous?r.vs_previous[0].toFixed(2)+"%":"起点";
+  timingRow($("stages"),i===3?"new":"old",labels[i],label,r.peak,r.us,max,change);
+ });
+}
+function plotTimings(){
+ const {rows,choice,changes}=data.timings[$("shape").value], idx=Number($("run").value);
+ const byTime=[...rows].sort((a,b)=>a.us[idx]-b.us[idx]);
+ const limit=byTime[byTime.length-1].us[idx], target=$("results");
+ target.replaceChildren();
+ for(const row of byTime){
+  const kind=(row.arm==="r3"?"old":"new")+(row.us[idx]===byTime[0].us[idx]?" best":"");
+  const reasons=[];
+  if(row.name===choice.prior)reasons.push("原列宽");
+  if([choice.tuned_r3,choice.tuned_axis0].includes(row.name))reasons.push("模型选中");
+  if(row.name===choice.fixed_width)reasons.push("保持列宽");
+  if(row.name===choice.constant_width)reasons.push("固定 128 列");
+  timingRow(target,kind,row.arm==="r3"?"第三轮":"融合轴 0",row.rows+" × "+row.width,row.size,row.us[idx],limit,reasons.join(" · "));
+ }
+ const get=name=>rows.find(r=>r.name===name);
+ const old=get(choice.prior),next=get(choice.tuned_axis0);
+ $("diff").textContent="模型为融合版选择 "+next.rows+" × "+next.width+"。与原来的 "+old.rows+" × "+old.width+" 相比，101 组输入中有 "+fmt(changes[0])+" 个 INT8 元素不同，差值最多为 1，另有 "+fmt(changes[1])+" 个行缩放值不同。固定原列宽的对照组中，三项输出逐字节一致。";
+}
+function plotWidths(){
+ const {rows,choices}=data.alignment[$("follow").value], arm=$("policy").value;
+ const options=rows.filter(r=>r.arm===arm), choice=choices[arm];
+ const best=options.reduce((a,b)=>a.us[0]<b.us[0]?a:b);
+ const limit=Math.max(...options.map(r=>r.us[0])), target=$("widths");
+ target.replaceChildren();
+ for(const row of options){
+  const kind=(arm==="r3"?"old":"new")+(row===best?" best":"");
+  const labels=[];
+  if(row.name===choice.original)labels.push("原模型");
+  if(row.name===choice.prefer_64)labels.push("优先 64 的倍数");
+  if(row.name===choice.power_of_two)labels.push("优先 2 的幂");
+  timingRow(target,kind,row.width,row.rows,row.size,row.us[0],limit,labels.join(" · "));
+ }
+ const pick=key=>options.find(r=>r.name===choice[key]);
+ const first=pick("original"),preferred=pick("prefer_64"),power=pick("power_of_two");
+ const gap=r=>(100*(r.us[0]/best.us[0]-1)).toFixed(2)+"%";
+ const note=options.some(r=>r.width%64===0)
+  ?"优先 64 的倍数后选择 "+preferred.width+" 列，差距为 "+gap(preferred)+"。"
+  :"没有 64 的倍数，仍使用原排序。";
+ const other=preferred===power?"":"优先 2 的幂则选择 "+power.width+" 列，差距为 "+gap(power)+"。";
+ $("penalty").textContent="最快为 "+best.width+" 列。原模型选择 "+first.width+" 列，与最快值的差距为 "+gap(first)+"。"+note+other;
+}
+function plotLongRows(){
+ const {rows,tried}=data.hidden[$("hidden").value], target=$("lstmTimes");
+ const labels=["第三轮半行","拆分后半行","拆分后整行"];
+ const limit=Math.max(...rows.map(r=>r.us)), best=Math.min(...rows.map(r=>r.us));
+ const signed=v=>(v>0?"+":"")+v.toFixed(2)+"%";
+ target.replaceChildren();
+ $("capacity").textContent="整行在第三轮需要 "+fmt(tried)+" B，超出预算 "+fmt(tried-data.budget)+" B。拆分逐元素定义后，整行放下了，还剩 "+fmt(data.budget-rows[2].size)+" B。";
+ rows.forEach((r,i)=>{
+  const kind=(i?"new":"old")+(r.us===best?" best":"");
+  timingRow(target,kind,labels[i],r.blocks+" 块",r.size,r.us,limit,i?signed(r.change):"起点");
+ });
+ $("gain").textContent="保持半行时，拆分使设备时间变化 "+signed(rows[1].change)+"。用释放的空间改为整行后，与第三轮半行相比，设备时间变化 "+signed(rows[2].change)+"，主机可见时间变化 "+signed(rows[2].host)+"。";
+}
+$("coverage").textContent=data.coverage.join(" → ")+" / "+data.total;
+$("family").onchange=setFamily;$("arm").onchange=draw;
+$("step").oninput=e=>showStep(e.target.value);
+$("prev").onclick=()=>showStep(+$("step").value-1);
+$("next").onclick=()=>showStep(+$("step").value+1);
+$("event").onclick=()=>{selected="";showStep(events.find(i=>i>+$("step").value)||events[0])};
+$("jump").onclick=()=>{selected="";showStep(peakStep)};
+setFamily();stages();
+for(const k of Object.keys(data.timings))$("shape").add(new Option(k.slice(5).replace("x"," × "),k));
+$("shape").onchange=plotTimings;$("run").onchange=plotTimings;
+plotTimings();
+for(const k of Object.keys(data.alignment))$("follow").add(new Option(k.slice(6).replace("x"," × "),k));
+$("follow").value="align-128x2304";
+$("follow").onchange=plotWidths;$("policy").onchange=plotWidths;
+plotWidths();
+for(const [k,v] of Object.entries(data.hidden))$("hidden").add(new Option(v.dtype+" · H = "+v.h,k));
+$("hidden").value="hidden-float-5120";
+$("hidden").onchange=plotLongRows;
+plotLongRows();
+</script>
+</html>
