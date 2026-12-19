@@ -578,7 +578,23 @@ template <typename T1, typename T2, uint32_t len>
 CATLASS_DEVICE void copy_ub_to_ub(LocalTensor<T1> dstTensor,
                                   LocalTensor<T2> srcTensor) {
   if constexpr (std::is_same_v<T1, T2>) {
-    AscendC::DataCopy(dstTensor, srcTensor, len);
+#if defined(TL_CCE_AICORE) && TL_CCE_AICORE == 300
+    // On M300 UB DataCopy truncates a partial 32-byte block. Copy only
+    // whole blocks with the vector pipe, then transfer the exact remaining
+    // FP32 words through the scalar pipe without rounding or overreading.
+    if constexpr (std::is_same_v<T1, float> && len % 8 != 0) {
+      constexpr uint32_t prefix = len / 8 * 8;
+      if constexpr (prefix != 0) AscendC::DataCopy(dstTensor, srcTensor, prefix);
+      AscendC::PipeBarrier<PIPE_ALL>();
+      auto src = srcTensor.template ReinterpretCast<uint32_t>();
+      auto dst = dstTensor.template ReinterpretCast<uint32_t>();
+      for (uint32_t i = prefix; i < len; ++i) dst.SetValue(i, src.GetValue(i));
+      AscendC::PipeBarrier<PIPE_ALL>();
+    } else
+#endif
+    {
+      AscendC::DataCopy(dstTensor, srcTensor, len);
+    }
   } else {
     if constexpr ((std::is_same_v<T1, float> && std::is_same_v<T2, half>) ||
                   (std::is_same_v<T1, float> &&
