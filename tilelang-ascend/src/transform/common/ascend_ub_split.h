@@ -12,7 +12,7 @@
 #include <utility>
 #include <vector>
 
-#include "../../op/ascend.h"
+#include "ascend_ub_broadcast.h"
 
 namespace tvm {
 namespace tl {
@@ -25,19 +25,31 @@ class AscendUBLiveRangeSplit {
   using Operand = std::function<const VarNode *(const PrimExpr &, int64_t, int)>;
   using FlatLoop = std::function<bool(const ForNode *)>;
   using Shapes = Map<Var, Array<PrimExpr>>;
-  using DMATiles = std::unordered_set<const VarNode *>;
+  using Tiles = std::unordered_set<const VarNode *>;
+  struct Features {
+    bool dma{false};
+    bool broadcast{false};
+    bool elementwise{false};
+  };
+  struct Proof {
+    Tiles dma;
+    Tiles broadcasts;
+  };
 
   AscendUBLiveRangeSplit(Operand full_operand, FlatLoop flat_loop)
       : full_operand_(std::move(full_operand)), flat_loop_(std::move(flat_loop)) {}
 
-  PrimFunc Rewrite(PrimFunc f, DMATiles *dma = nullptr) {
+  PrimFunc Rewrite(PrimFunc f, Proof &proof, Features features) {
+    features_ = features;
+    const bool dma = features.dma;
+    const bool broadcast = features.broadcast;
     shapes_ = f->GetAttr<Shapes>("logic_buffer_shapes").value_or(Shapes{});
     if (dma) {
       for (const auto &entry : f->buffer_map) {
         if (entry.second.scope() == "global" && entry.second->dtype == DataType::Float(16))
           inputs_.insert(entry.second->data.get());
       }
-      if (inputs_.empty()) return f;
+      if (inputs_.empty() && !broadcast) return f;
     }
     auto body = f->body;
     // No conditional lifetimes, local allocations inside control flow, or
@@ -55,6 +67,8 @@ class AscendUBLiveRangeSplit {
           return f;
         const Var &var = alloc->buffer_var;
         names_.insert(var->name_hint);
+        if (broadcast && alloc->dtype == DataType::UInt(8))
+          scratch_[var.get()] = alloc->ConstantAllocationSize();
         bool half = dma && alloc->dtype == DataType::Float(16);
         if ((alloc->dtype == DataType::Float(32) || half) && Dense(shapes_, var)) {
           if (half) half_.insert(var.get());
@@ -81,20 +95,22 @@ class AscendUBLiveRangeSplit {
       auto it = webs_.find(var.get());
       if (it == webs_.end()) continue;
       const auto &webs = it->second;
+      if (broadcasts_.count(var.get())) proof.broadcasts.insert(var.get());
       for (size_t i = 1; i < webs.size(); ++i) {
         auto name = std::string(var->name_hint) + "_ubv" + std::to_string(i);
         while (!names_.insert(name).second) name += "_";
         Var fresh(name, var->type_annotation, var->span);
         if (half_.count(var.get())) {
-          dma->insert(var.get());
-          dma->insert(fresh.get());
+          proof.dma.insert(var.get());
+          proof.dma.insert(fresh.get());
         }
+        if (broadcasts_.count(var.get())) proof.broadcasts.insert(fresh.get());
         origins.Set(fresh->name_hint, var->name_hint);
         rename.copies[var.get()].push_back(fresh);
         for (size_t pos : webs[i]) rename.uses[pos].Set(var, fresh);
       }
     }
-    if (origins.empty() || (dma && dma->empty())) return f;
+    if (origins.empty() || (dma && !broadcast && proof.dma.empty())) return f;
 
     Stmt rewritten = rename(f->body);
     ICHECK_EQ(rename.position, n_stmts_);
@@ -139,19 +155,8 @@ class AscendUBLiveRangeSplit {
     });
   }
 
-  // An access_ptr's first argument must be the inert type annotation,
-  // not an arbitrary expression with the same dtype hiding another read.
-  static const CallNode *TypedPointer(const PrimExpr &arg) {
-    const auto *ptr = arg.as<CallNode>();
-    if (!ptr || !ptr->op.same_as(builtin::tvm_access_ptr()) || ptr->args.size() != 5)
-      return nullptr;
-    const auto *tag = ptr->args[0].as<CallNode>();
-    static const Op &annotation = Op::Get("tir.type_annotation");
-    return tag && tag->op.same_as(annotation) && tag->args.empty() ? ptr : nullptr;
-  }
-
   const VarNode *OperandBuffer(const PrimExpr &arg, int64_t count, int mask) const {
-    const auto *ptr = TypedPointer(arg);
+    const auto *ptr = UBTypedPointer(arg);
     if (!ptr) return nullptr;
     DataType dtype = ptr->args[0].dtype();
     if (dtype != DataType::Float(32) &&
@@ -185,7 +190,7 @@ class AscendUBLiveRangeSplit {
     if (!shape.defined() || shape.value()[0].as<IntImmNode>()->value != m->value ||
         shape.value()[1].as<IntImmNode>()->value != n->value)
       return nullptr;
-    const auto *src = TypedPointer(args[1]);
+    const auto *src = UBTypedPointer(args[1]);
     if (!src || src->args[0].dtype() != DataType::Float(16) ||
         !inputs_.count(src->args[1].as<VarNode>()) ||
         !(src->args[2].dtype().is_int() || src->args[2].dtype().is_uint()) ||
@@ -252,6 +257,28 @@ class AscendUBLiveRangeSplit {
       Exclude(eval->value);
       return true;
     }
+    if (features_.broadcast && op.same_as(ascend_broadcast())) {
+      DenseUBBroadcast bc;
+      if (bc.Match(call, shapes_, scratch_, full_operand_)) {
+        Record(bc.dst, pos, true);
+        Record(bc.src, pos, false);
+        broadcasts_.insert(bc.dst);
+        Exclude(args[3]);
+        return true;
+      }
+    }
+    if (features_.elementwise && op.same_as(ascend_fill()) && args.size() == 4) {
+      const auto *tag = args[0].as<StringImmNode>();
+      const auto *count = args[3].as<IntImmNode>();
+      if (tag && tag->value == "Fill<float>" && count && count->value > 0 &&
+          args[2].as<FloatImmNode>() && args[2].dtype() == DataType::Float(32)) {
+        if (const auto *dst = DenseUBBroadcast::FloatBuffer(args[1], count->value, 2,
+                                                          full_operand_)) {
+          Record(dst, pos, true);
+          return true;
+        }
+      }
+    }
     if (op.same_as(ascend_pipe_barrier()) || op.same_as(ascend_fill()) ||
         op.same_as(ascend_reduce()) || op.same_as(ascend_broadcast()) ||
         op.same_as(ascend_clamp()) || op.same_as(ascend_round()) || op.same_as(ascend_max()) ||
@@ -259,11 +286,13 @@ class AscendUBLiveRangeSplit {
       Exclude(eval->value);
       return true;
     }
-    const bool binary =
-        op.same_as(ascend_add()) || op.same_as(ascend_mul()) || op.same_as(ascend_div());
-    const bool scalar = op.same_as(ascend_muls()) || op.same_as(ascend_adds());
-    const bool unary =
-        op.same_as(ascend_exp()) || op.same_as(ascend_abs()) || op.same_as(ascend_sqrt());
+    const bool extra = features_.elementwise;
+    const bool binary = op.same_as(ascend_add()) || op.same_as(ascend_mul()) ||
+                        op.same_as(ascend_div()) || (extra && op.same_as(ascend_sub()));
+    const bool scalar = op.same_as(ascend_muls()) || op.same_as(ascend_adds()) ||
+                        (extra && (op.same_as(ascend_maxs()) || op.same_as(ascend_mins())));
+    const bool unary = op.same_as(ascend_exp()) || op.same_as(ascend_abs()) ||
+                       op.same_as(ascend_sqrt()) || (extra && op.same_as(ascend_reciprocal()));
     const bool cast = op.same_as(ascend_cast());
     const bool reduce = op.same_as(ascend_wholereducesum());
     if (!(binary || scalar || unary || cast || reduce)) return false;
@@ -354,8 +383,11 @@ class AscendUBLiveRangeSplit {
   Operand full_operand_;
   FlatLoop flat_loop_;
   Shapes shapes_;
-  DMATiles half_;
-  DMATiles inputs_;
+  Tiles half_;
+  Tiles inputs_;
+  Features features_;
+  Tiles broadcasts_;
+  DenseUBBroadcast::Scratch scratch_;
   size_t loop_begin_{0};
   size_t n_stmts_{0};
   std::unordered_set<std::string> names_;

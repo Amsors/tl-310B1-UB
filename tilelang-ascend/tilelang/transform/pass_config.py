@@ -77,6 +77,22 @@ class PassConfigKey(str, Enum):
     Requires TL_ASCEND_UB_LIVE_RANGE_SPLIT and TL_ASCEND_UB_LOOP_REUSE.
     Incomplete or padded rows are excluded. Disabled by default."""
 
+    TL_ASCEND_UB_SPLIT_ELEMENTWISE = "tl.ascend_ub_split_elementwise"
+    """Also try splitting FP32 definitions involving full Fill, Sub,
+    Reciprocal, Maxs and Mins. Requires TL_ASCEND_UB_LIVE_RANGE_SPLIT.
+    Evaluated independently of the DMA candidate. Disabled by default."""
+
+    TL_ASCEND_UB_SPLIT_BROADCAST = "tl.ascend_ub_split_broadcast"
+    """Recognize full aligned FP32 broadcast definitions and compact reads
+    when splitting UB lifetimes. Requires TL_ASCEND_UB_LIVE_RANGE_SPLIT and
+    TL_ASCEND_UB_LOOP_REUSE. Disabled by default."""
+
+    TL_ASCEND_UB_FUSE_BROADCAST_MUL = "tl.ascend_ub_fuse_broadcast_mul"
+    """Consume compact FP32 vectors in place of fully covered Broadcast
+    temporaries on the right of Mul. Select "axis0", "axis1", or "both".
+    Requires M300 AscendC, compact placement and automatic synchronization.
+    For flat serial loops enable TL_ASCEND_UB_LOOP_REUSE. Empty by default."""
+
     TL_ASCEND_UB_VECTOR_BROADCAST = "tl.ascend_ub_vector_broadcast"
     """Select row copies or vector fills for aligned 2D FP32 UB broadcasts
     on M300 with automatic synchronization. Independent of UB splitting.

@@ -3133,6 +3133,16 @@ bool CodeGenTileLangAscend::EmitVectorHelper(const ObjectRef &semantic_op,
     PrintOpCall(op, "AscendC::Xor", {0, op->args.size()}, {0, 0});
   } else if (semantic_op.same_as(tl::ascend_broadcast())) {
     BroadcastOpCodegen(op);
+  } else if (semantic_op.same_as(tl::ascend_m300_broadcast_mul())) {
+    ICHECK_EQ(platform_, "M300");
+    ICHECK_EQ(op->args.size(), 6);
+    // The compact coefficients for axis 1 are read by the scalar pipe.
+    // Preserve full fences even when Bisheng auto synchronization is off.
+    EmitVectorCall("AscendC::PipeBarrier<PIPE_ALL>", {});
+    EmitVectorCall("tl::ascend::M300BroadcastMul<" + PrintExpr(op->args[3]) + ", " +
+                       PrintExpr(op->args[4]) + ", " + PrintExpr(op->args[5]) + ">",
+                   CollectBufferArgs(op->args, 0, 3));
+    EmitVectorCall("AscendC::PipeBarrier<PIPE_ALL>", {});
   } else if (semantic_op.same_as(tl::ascend_tail_unary())) {
     TailUnaryOpCodegen(op);
   } else if (semantic_op.same_as(tl::ascend_tail_binary())) {

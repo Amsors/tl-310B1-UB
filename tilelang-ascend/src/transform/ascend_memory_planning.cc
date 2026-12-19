@@ -30,6 +30,7 @@
 
 #include "../op/ascend.h"
 #include "../op/builtin.h"
+#include "./common/ascend_ub_broadcast_fusion.h"
 #include "./common/ascend_ub_path.h"
 #include "./common/ascend_ub_split.h"
 #include "./common/attr.h"
@@ -57,6 +58,9 @@ TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_budget", Integer);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_loop_reuse", Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_live_range_split", Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_split_dma", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_split_broadcast", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_split_elementwise", Bool);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_fuse_broadcast_mul", String);
 
 static size_t AlignUp(size_t value, size_t alignment) {
   return ((value + alignment - 1) / alignment) * alignment;
@@ -96,34 +100,60 @@ public:
         << "tl.ascend_ub_budget requires an explicit UB strategy and a positive "
            "32-byte multiple no larger than " << ASCEND_SHARED_MEM_SIZE;
     const int64_t limit = budget ? budget : ASCEND_SHARED_MEM_SIZE;
-    using DMATiles = AscendUBLiveRangeSplit::DMATiles;
-    auto plan = [&](const PrimFunc &func, DMATiles dma = {}) {
+    using Proof = AscendUBLiveRangeSplit::Proof;
+    auto plan = [&](const PrimFunc &func, Proof proof = {}) {
       return std::make_unique<AscendMemoryPlanner>(
           func, external_address_map, shapes(func), auto_ascend_memory_planning, ub_strategy,
-          auto_sync, path_steps, limit, loop_reuse, std::move(dma));
+          auto_sync, path_steps, limit, loop_reuse, std::move(proof));
     };
     auto selected = plan(f);
-    if (ctx->GetConfig<Bool>("tl.ascend_ub_live_range_split", Bool(false)).value() &&
-        auto_sync && ub_strategy == "compact" && external_address_map.empty() &&
-        f->GetAttr<String>("npu_platform").value_or(String("")) == "M300") {
-      // Compare plans under the real limit (which also controls placement
-      // retries). Keep the original IR on ties. Never catch unrelated errors.
+    const bool rewrite = auto_sync && ub_strategy == "compact" && external_address_map.empty() &&
+                         f->GetAttr<String>("npu_platform").value_or(String("")) == "M300" &&
+                         IsAscendC(f);
+    if (rewrite && ctx->GetConfig<Bool>("tl.ascend_ub_live_range_split", Bool(false)).value()) {
+      const bool dma =
+          loop_reuse && ctx->GetConfig<Bool>("tl.ascend_ub_split_dma", Bool(false)).value();
+      const bool broadcasts =
+          loop_reuse && ctx->GetConfig<Bool>("tl.ascend_ub_split_broadcast", Bool(false)).value();
+      const bool elementwise =
+          ctx->GetConfig<Bool>("tl.ascend_ub_split_elementwise", Bool(false)).value();
+      // Generate all candidates from the same IR before replacing the planner
+      // that owns its buffer identities. Keep the earlier plan on ties.
       const PrimFunc original = f;
-      PrimFunc plain = selected->SplitCandidate(original);
-      DMATiles dma;
-      PrimFunc transfers = original;
-      if (loop_reuse && ctx->GetConfig<Bool>("tl.ascend_ub_split_dma", Bool(false)).value())
-        transfers = selected->SplitCandidate(original, &dma);
-      auto consider = [&](PrimFunc candidate, DMATiles loads) {
-        if (candidate.same_as(original)) return;
-        auto alternative = plan(candidate, std::move(loads));
+      std::vector<std::pair<PrimFunc, Proof>> candidates;
+      auto split = [&](AscendUBLiveRangeSplit::Features features) {
+        Proof proof;
+        auto candidate = selected->SplitCandidate(original, proof, features);
+        // A single definition can shorten a loop lifetime without renaming.
+        if (!candidate.same_as(original) || !proof.broadcasts.empty())
+          candidates.emplace_back(std::move(candidate), std::move(proof));
+      };
+      split({});
+      if (dma) split({true, false, false});
+      if (broadcasts) split({dma, true, false});
+      if (elementwise) split({false, false, true});
+      for (auto &[candidate, proof] : candidates) {
+        auto alternative = plan(candidate, std::move(proof));
         if (alternative->UBBytes() < selected->UBBytes()) {
           selected = std::move(alternative);
           f = std::move(candidate);
         }
-      };
-      consider(std::move(plain), {});
-      consider(std::move(transfers), std::move(dma));
+      }
+    }
+    auto fusion =
+        ctx->GetConfig<String>("tl.ascend_ub_fuse_broadcast_mul", String("")).value();
+    ICHECK(fusion.empty() || fusion == "axis0" || fusion == "axis1" || fusion == "both")
+        << "Unknown tl.ascend_ub_fuse_broadcast_mul: " << fusion;
+    if (rewrite && !fusion.empty()) {
+      auto fused = selected->FusionCandidate(f, fusion);
+      if (!fused.same_as(f)) {
+        auto alternative = plan(fused, selected->GetProof());
+        // Fusion can save work even at equal capacity. Never grow the span.
+        if (alternative->UBBytes() <= selected->UBBytes()) {
+          selected = std::move(alternative);
+          f = std::move(fused);
+        }
+      }
     }
     const auto &planner = *selected;
     ICHECK_LE(planner.UBBytes(), limit)
@@ -157,6 +187,13 @@ public:
   }
 
 private:
+  static bool IsAscendC(const PrimFunc &func) {
+    auto target = func->GetAttr<Target>(tvm::attr::kTarget);
+    if (!target.defined()) return false;
+    auto model = target.value()->GetAttr<String>("model").value_or(String(""));
+    return model == "ascendc" || model == "auto";
+  }
+
   class AscendMemoryPlanner : public StmtExprVisitor {
   public:
     explicit AscendMemoryPlanner(const PrimFunc &func,
@@ -164,9 +201,9 @@ private:
                                  Map<Var, Array<PrimExpr>> external_shape_map,
                                  bool auto_plan, String ub_strategy, bool auto_sync, int path_steps,
                                  int ub_budget, bool loop_reuse,
-                                 AscendUBLiveRangeSplit::DMATiles dma)
+                                 AscendUBLiveRangeSplit::Proof proof)
         : memory_auto_plan(auto_plan), ub_strategy_(ub_strategy), auto_sync_(auto_sync),
-          path_steps_(path_steps), dma_tiles_(std::move(dma)) {
+          path_steps_(path_steps), proof_(std::move(proof)) {
       bool m300 = func->GetAttr<String>("npu_platform").value_or(String("")) == "M300";
       allow_inplace_ = ub_strategy_ == "inplace" && m300;
       allow_loop_reuse_ = loop_reuse && auto_sync && m300 && !ub_strategy_.empty();
@@ -201,17 +238,23 @@ private:
     int64_t UBLowerBound() const { return ub_lower_bound_; }
     int PathIterations() const { return path_iterations_; }
 
-    PrimFunc SplitCandidate(const PrimFunc &func,
-                            AscendUBLiveRangeSplit::DMATiles *dma = nullptr) const {
-      auto target = func->GetAttr<Target>(tvm::attr::kTarget);
-      if (!target.defined()) return func;
-      auto model = target.value()->GetAttr<String>("model").value_or(String(""));
-      if (model != "ascendc" && model != "auto") return func;
-      auto operand = [this, dma](const PrimExpr &arg, int64_t n, int mask) {
-        return FullUBOperand(arg, n, mask, dma == nullptr);
+    const AscendUBLiveRangeSplit::Proof &GetProof() const { return proof_; }
+
+    PrimFunc FusionCandidate(const PrimFunc &func, String mode) const {
+      auto operand = [this](const PrimExpr &arg, int64_t n, int mask) {
+        return FullUBOperand(arg, n, mask);
       };
       auto flat = [this](const ForNode *loop) { return IsFlatLoop(loop); };
-      return AscendUBLiveRangeSplit(operand, flat).Rewrite(func, dma);
+      return AscendUBBroadcastFusion(operand, flat, std::move(mode)).Rewrite(func);
+    }
+
+    PrimFunc SplitCandidate(const PrimFunc &func, AscendUBLiveRangeSplit::Proof &proof,
+                            AscendUBLiveRangeSplit::Features features) const {
+      auto operand = [this, features](const PrimExpr &arg, int64_t n, int mask) {
+        return FullUBOperand(arg, n, mask, !features.dma);
+      };
+      auto flat = [this](const ForNode *loop) { return IsFlatLoop(loop); };
+      return AscendUBLiveRangeSplit(operand, flat).Rewrite(func, proof, features);
     }
 
   private:
@@ -347,13 +390,29 @@ private:
     const VarNode *LoopOverwrite(const CallNode *call) const {
       // Only the internal candidate carries these identities. Every use
       // of such a tile was proved to be a full GM load or a Cast read.
-      if (!dma_tiles_.empty() && call->op.same_as(builtin::call_extern()) &&
+      if (!proof_.dma.empty() && call->op.same_as(builtin::call_extern()) &&
           call->args.size() == 9) {
         const auto *ptr = call->args[2].as<CallNode>();
         if (ptr && ptr->op.same_as(builtin::tvm_access_ptr()) && ptr->args.size() == 5) {
           const auto *dst = ptr->args[1].as<VarNode>();
-          if (dma_tiles_.count(dst)) return dst;
+          if (proof_.dma.count(dst)) return dst;
         }
+      }
+      if (!proof_.broadcasts.empty() && call->op.same_as(ascend_broadcast()) &&
+          call->args.size() == 9) {
+        const auto *ptr = UBTypedPointer(call->args[1]);
+        const auto *dst = ptr ? ptr->args[1].as<VarNode>() : nullptr;
+        if (proof_.broadcasts.count(dst)) return dst;
+      }
+      if (call->op.same_as(ascend_m300_broadcast_mul()) && call->args.size() == 6) {
+        const int64_t rows = DenseUBBroadcast::Number(call->args[4]);
+        const int64_t cols = DenseUBBroadcast::Number(call->args[5]);
+        if (rows <= 1 || cols <= 1 || rows > ASCEND_SHARED_MEM_SIZE / 4 / cols) return nullptr;
+        const auto *dst = FullUBOperand(call->args[0], rows * cols, 2);
+        if (!dst) return nullptr;
+        for (size_t i = 1; i < call->args.size(); ++i)
+          if (UsesVar(call->args[i], [dst](const VarNode *v) { return v == dst; })) return nullptr;
+        return dst;
       }
       size_t dst_index = 0;
       if (call->op.same_as(ascend_clamp()) && call->args.size() == 6)
@@ -1560,7 +1619,7 @@ private:
     String ub_strategy_;
     bool auto_sync_;
     int path_steps_;
-    AscendUBLiveRangeSplit::DMATiles dma_tiles_;
+    AscendUBLiveRangeSplit::Proof proof_;
     int path_iterations_{0};
     bool allow_inplace_{false};
     bool allow_loop_reuse_{false};

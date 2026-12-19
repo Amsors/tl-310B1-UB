@@ -294,6 +294,7 @@ GetOperationConfig() {
       {"tl.ascend_bitwise_xor",
        {{{0, "write"}, {1, "read"}, {2, "read"}}, "PIPE_V"}},
       {"tl.ascend_broadcast", {{{1, "write"}, {2, "read"}}, "PIPE_V"}},
+      {"tl.ascend_m300_broadcast_mul", {{{0, "write"}, {1, "read"}, {2, "read"}}, "PIPE_V"}},
       {"tl.ascend_fill", {{{1, "write"}}, "PIPE_V"}},
       {"tl.arith_progression", {{{1, "write"}}, "PIPE_V"}},
       {"tl.ascend_sort",

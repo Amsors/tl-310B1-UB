@@ -188,6 +188,9 @@ TVM_DLL const Op &ascend_bitwise_xor();
 
 TVM_DLL const Op &ascend_broadcast();
 
+// Internal M300 helper. The third operand holds the compact FP32 coefficients.
+TVM_DLL const Op &ascend_m300_broadcast_mul();
+
 TVM_DLL const Op &ascend_row_expand_mul();
 
 TVM_DLL const Op &ascend_reinterpretcast();

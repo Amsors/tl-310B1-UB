@@ -231,6 +231,7 @@ TL_ASCEND_SEMANTIC_OP(ascend_exp_experiment, "", 3, 3, kArityOnly)
 TL_ASCEND_PHYSICAL(ascend_exp_experiment_raw_normal, kAlways, kFloat16Float32,
                    kSame12, kNone, kRawExpExperiment, "exp_mask")
 
+TL_ASCEND_COMPOSITE_HELPER(ascend_m300_broadcast_mul_composite, ascend_m300_broadcast_mul, 6)
 TL_ASCEND_COMPOSITE_HELPER(ascend_tail_unary_composite, ascend_tail_unary, 6)
 TL_ASCEND_COMPOSITE_HELPER(ascend_tail_binary_composite, ascend_tail_binary, 7)
 TL_ASCEND_COMPOSITE_HELPER(ascend_tail_scalar_composite, ascend_tail_scalar, 7)

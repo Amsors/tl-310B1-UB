@@ -2140,6 +2140,21 @@ Broadcast(const LocalTensor<T> &dst, const LocalTensor<T> &src,
     }
   }
 }
+
+// Like the original FP32 Mul, use the count overload on dav-m300. Keep the
+// compact operand on the right. There is no intermediate broadcast tile.
+template <int32_t axis, int32_t rows, int32_t cols>
+CATLASS_DEVICE void M300BroadcastMul(const LocalTensor<float> &dst, const LocalTensor<float> &x,
+                                    const LocalTensor<float> &scale) {
+  static_assert((axis == 0 || axis == 1) && rows > 1 && cols > 1 && cols % 8 == 0);
+  for (int32_t row = 0; row < rows; ++row) {
+    if constexpr (axis == 0) {
+      AscendC::Mul(dst[row * cols], x[row * cols], scale, cols);
+    } else {
+      AscendC::Muls(dst[row * cols], x[row * cols], scale.GetValue(row), cols);
+    }
+  }
+}
 #endif
 
 template <typename T, int32_t dim, int32_t axis, bool isReuseSource = false,
