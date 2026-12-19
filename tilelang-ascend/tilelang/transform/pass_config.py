@@ -98,6 +98,13 @@ class PassConfigKey(str, Enum):
     on M300 with automatic synchronization. Independent of UB splitting.
     Keeps the original layout and both full barriers. Disabled by default."""
 
+    TL_ASCEND_UB_REWRITE_POLICY = "tl.ascend_ub_rewrite_policy"
+    """Opt in to M300 UB candidate selection with m300_ub_policy().
+    "capacity" retains a fitting baseline and otherwise enables the full
+    broadcast and elementwise pass. "balanced" also screens dense loop-local
+    multiplies and tries protected last-use coalescing under pressure.
+    "coalesce" probes the latter on its own. Empty keeps manual options."""
+
     TL_ASCEND_AUTO_CV_COMBINE = "tl.ascend_auto_cv_combine"
     """Enable/disable TileLang CombineCV pass. Default: True.
 

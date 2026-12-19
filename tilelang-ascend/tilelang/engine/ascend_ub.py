@@ -15,6 +15,36 @@ from tilelang.transform.pass_config import process_default_pass_config
 M300_UB_BYTES = 196352
 
 
+def m300_ub_policy(policy: str = "balanced", *, budget: int = M300_UB_BYTES) -> dict:
+    """Build a fresh pass_configs mapping for a single M300 AscendC kernel.
+
+    Both policies start with compact placement, loop reuse and independent
+    FP32/DMA definitions. "capacity" tries the full extra rewrite only on
+    overflow. "balanced" also screens repeated short-row broadcasts for
+    fusion and can rescue straight-line FP32 chains by coalescing last uses.
+    "coalesce" isolates the latter for analysis even at a generous budget.
+
+    These flags preserve the supplied tile and its reduction order. Use
+    select_ub_tile to compare compatible specializations. Manual broadcast
+    splitting, elementwise splitting and fusion flags are mutually exclusive
+    with this controller. No defaults are changed outside this mapping.
+    """
+    if policy not in ("capacity", "balanced", "coalesce"):
+        raise ValueError(f"Unknown M300 UB rewrite policy: {policy!r}")
+    if type(budget) is not int or not 0 < budget <= M300_UB_BYTES or budget % 32:
+        raise ValueError(f"UB budget must be a positive multiple of 32 up to {M300_UB_BYTES} bytes")
+    return {
+        "tl.ascend_auto_sync": True,
+        "tl.ascend_ub_strategy": "compact",
+        "tl.ascend_ub_budget": budget,
+        "tl.ascend_ub_loop_reuse": True,
+        "tl.ascend_ub_live_range_split": True,
+        "tl.ascend_ub_split_dma": True,
+        "tl.ascend_ub_vector_broadcast": True,
+        "tl.ascend_ub_rewrite_policy": policy,
+    }
+
+
 @dataclass(frozen=True)
 class UBTile:
     """A feasible specialization and its preceding capacity failures."""

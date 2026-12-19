@@ -31,6 +31,7 @@
 #include "../op/ascend.h"
 #include "../op/builtin.h"
 #include "./common/ascend_ub_broadcast_fusion.h"
+#include "./common/ascend_ub_decision.h"
 #include "./common/ascend_ub_path.h"
 #include "./common/ascend_ub_split.h"
 #include "./common/attr.h"
@@ -61,6 +62,7 @@ TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_split_dma", Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_split_broadcast", Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_split_elementwise", Bool);
 TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_fuse_broadcast_mul", String);
+TVM_REGISTER_PASS_CONFIG_OPTION("tl.ascend_ub_rewrite_policy", String);
 
 static size_t AlignUp(size_t value, size_t alignment) {
   return ((value + alignment - 1) / alignment) * alignment;
@@ -100,66 +102,124 @@ public:
         << "tl.ascend_ub_budget requires an explicit UB strategy and a positive "
            "32-byte multiple no larger than " << ASCEND_SHARED_MEM_SIZE;
     const int64_t limit = budget ? budget : ASCEND_SHARED_MEM_SIZE;
+    // Keep the source planner alive while splitting the same original body.
+    // TIR, proof and layout must always advance as one candidate.
     using Proof = AscendUBLiveRangeSplit::Proof;
-    auto plan = [&](const PrimFunc &func, Proof proof = {}) {
-      return std::make_unique<AscendMemoryPlanner>(
-          func, external_address_map, shapes(func), auto_ascend_memory_planning, ub_strategy,
-          auto_sync, path_steps, limit, loop_reuse, std::move(proof));
+    struct Candidate {
+      PrimFunc func;
+      std::shared_ptr<AscendMemoryPlanner> layout;
+      String choice;
+      int64_t bytes() const { return layout->UBBytes(); }
     };
-    auto selected = plan(f);
+    int plans = 0;
+    auto plan = [&](const PrimFunc &func, const String &choice, Proof proof = {},
+                    bool coalesce = false) {
+      ++plans;
+      return Candidate{func, std::make_shared<AscendMemoryPlanner>(
+                                 func, external_address_map, shapes(func),
+                                 auto_ascend_memory_planning, ub_strategy, auto_sync, path_steps,
+                                 limit, loop_reuse, std::move(proof), coalesce),
+                       choice};
+    };
+    const auto original = plan(f, "keep");
+    auto selected = original;
     const bool rewrite = auto_sync && ub_strategy == "compact" && external_address_map.empty() &&
                          f->GetAttr<String>("npu_platform").value_or(String("")) == "M300" &&
                          IsAscendC(f);
-    if (rewrite && ctx->GetConfig<Bool>("tl.ascend_ub_live_range_split", Bool(false)).value()) {
-      const bool dma =
-          loop_reuse && ctx->GetConfig<Bool>("tl.ascend_ub_split_dma", Bool(false)).value();
-      const bool broadcasts =
-          loop_reuse && ctx->GetConfig<Bool>("tl.ascend_ub_split_broadcast", Bool(false)).value();
-      const bool elementwise =
-          ctx->GetConfig<Bool>("tl.ascend_ub_split_elementwise", Bool(false)).value();
-      // Generate all candidates from the same IR before replacing the planner
-      // that owns its buffer identities. Keep the earlier plan on ties.
-      const PrimFunc original = f;
-      std::vector<std::pair<PrimFunc, Proof>> candidates;
-      auto split = [&](AscendUBLiveRangeSplit::Features features) {
-        Proof proof;
-        auto candidate = selected->SplitCandidate(original, proof, features);
-        // A single definition can shorten a loop lifetime without renaming.
-        if (!candidate.same_as(original) || !proof.broadcasts.empty())
-          candidates.emplace_back(std::move(candidate), std::move(proof));
-      };
-      split({});
-      if (dma) split({true, false, false});
-      if (broadcasts) split({dma, true, false});
-      if (elementwise) split({false, false, true});
-      for (auto &[candidate, proof] : candidates) {
-        auto alternative = plan(candidate, std::move(proof));
-        if (alternative->UBBytes() < selected->UBBytes()) {
-          selected = std::move(alternative);
-          f = std::move(candidate);
-        }
-      }
-    }
+    auto flag = [&](const char *key) { return ctx->GetConfig<Bool>(key, Bool(false)).value(); };
+    const bool splitting = rewrite && flag("tl.ascend_ub_live_range_split");
+    const bool dma = splitting && loop_reuse && flag("tl.ascend_ub_split_dma");
+    const bool broadcasts = splitting && loop_reuse && flag("tl.ascend_ub_split_broadcast");
+    const bool elementwise = splitting && flag("tl.ascend_ub_split_elementwise");
     auto fusion =
         ctx->GetConfig<String>("tl.ascend_ub_fuse_broadcast_mul", String("")).value();
     ICHECK(fusion.empty() || fusion == "axis0" || fusion == "axis1" || fusion == "both")
         << "Unknown tl.ascend_ub_fuse_broadcast_mul: " << fusion;
-    if (rewrite && !fusion.empty()) {
-      auto fused = selected->FusionCandidate(f, fusion);
-      if (!fused.same_as(f)) {
-        auto alternative = plan(fused, selected->GetProof());
-        // Fusion can save work even at equal capacity. Never grow the span.
-        if (alternative->UBBytes() <= selected->UBBytes()) {
-          selected = std::move(alternative);
-          f = std::move(fused);
+    auto policy = ctx->GetConfig<String>("tl.ascend_ub_rewrite_policy", String("")).value();
+    ICHECK(policy.empty() || policy == "capacity" || policy == "balanced" || policy == "coalesce")
+        << "Unknown tl.ascend_ub_rewrite_policy: " << policy;
+    const bool controlled = rewrite && !policy.empty();
+    if (controlled) {
+      ICHECK(dma && flag("tl.ascend_ub_vector_broadcast") &&
+             !broadcasts && !elementwise && fusion.empty())
+          << "tl.ascend_ub_rewrite_policy requires loop reuse, live range and DMA splitting, "
+             "vector broadcast, and no manual broadcast or elementwise rewrites";
+    }
+    auto split = [&](AscendUBLiveRangeSplit::Features features, const String &choice) {
+      Proof proof;
+      auto candidate = original.layout->SplitCandidate(original.func, proof, features);
+      // A single definition can shorten a loop lifetime without renaming.
+      if (candidate.same_as(original.func) && proof.broadcasts.empty()) return;
+      auto alternative = plan(candidate, choice, std::move(proof));
+      if (alternative.bytes() < selected.bytes()) selected = std::move(alternative);
+    };
+    auto fuse = [&](const Candidate &from, const String &mode) {
+      auto fused = from.layout->FusionCandidate(from.func, mode);
+      if (fused.same_as(from.func)) return from;
+      auto alternative = plan(fused, mode, from.layout->GetProof());
+      return alternative.bytes() <= from.bytes() ? alternative : from;
+    };
+    if (splitting) {
+      split({}, "keep");
+      if (dma) split({true, false, false}, "keep");
+    }
+    const auto base = selected;
+    const int baseline_plans = plans;
+    const bool pressure = base.bytes() > limit;
+    const auto &work = base.layout->BroadcastWork();
+    String reason = "fit";
+    if (!controlled) {
+      // Preserve the manual candidates, order and tie breaks.
+      if (broadcasts) split({dma, true, false}, "broadcast");
+      if (elementwise) split({false, false, true}, "elementwise");
+      if (rewrite && !fusion.empty()) selected = fuse(selected, fusion);
+    } else if (policy != "coalesce" && pressure) {
+      reason = "pressure";
+      split({dma, true, false}, "broadcast");
+      split({false, false, true}, "elementwise");
+      const auto best_split = selected;
+      if (policy == "capacity") {
+        selected = fuse(best_split, "both");
+      } else if (selected.bytes() > limit) {
+        selected = fuse(best_split, "axis0");
+        if (selected.bytes() > limit) {
+          // Always evaluate the all-axis fallback from the unfused body.
+          auto both = fuse(best_split, "both");
+          if (both.bytes() < selected.bytes()) selected = std::move(both);
         }
       }
+    } else if (policy == "balanced" && work.Try()) {
+      reason = "screen";
+      split({dma, true, false}, "broadcast");
+      selected = fuse(selected, "axis0");
+      if (selected.choice != "axis0" || selected.bytes() >= base.bytes() ||
+          !work.Confirm(selected.func)) {
+        // An incomplete match must not silently commit the tentative split.
+        selected = base;
+        reason = "rollback";
+      }
     }
-    const auto &planner = *selected;
+    if (controlled &&
+        (policy == "coalesce" || (policy == "balanced" && selected.bytes() > limit))) {
+      if (policy == "coalesce") reason = "forced";
+      if (M300CanCoalesce(base.func->body)) {
+        auto candidate = plan(base.func, "coalesce", base.layout->GetProof(), true);
+        if (candidate.bytes() < selected.bytes()) selected = std::move(candidate);
+      }
+    }
+    f = selected.func;
+    const auto &planner = *selected.layout;
     ICHECK_LE(planner.UBBytes(), limit)
         << "UB layout exceeds budget: " << planner.UBBytes() << " bytes, lower bound "
         << planner.UBLowerBound() << ", limit " << limit;
     auto fn_attr = f.CopyOnWrite()->attrs.CopyOnWrite();
+    if (controlled) {
+      fn_attr->dict.Set("tl.ascend_ub_base_bytes", Integer(base.bytes()));
+      fn_attr->dict.Set("tl.ascend_ub_extra_plans", Integer(plans - baseline_plans));
+      fn_attr->dict.Set("tl.ascend_ub_decision", selected.choice);
+      fn_attr->dict.Set("tl.ascend_ub_reason", reason);
+      fn_attr->dict.Set("tl.ascend_ub_merged", Integer(planner.MergedCount()));
+    }
     // An explicit zero distinguishes a UB-free kernel from the legacy path.
     if (!ub_strategy.empty()) {
       fn_attr->dict.Set("tl.ascend_ub_bytes", Integer(planner.UBBytes()));
@@ -201,11 +261,12 @@ private:
                                  Map<Var, Array<PrimExpr>> external_shape_map,
                                  bool auto_plan, String ub_strategy, bool auto_sync, int path_steps,
                                  int ub_budget, bool loop_reuse,
-                                 AscendUBLiveRangeSplit::Proof proof)
+                                 AscendUBLiveRangeSplit::Proof proof, bool coalesce)
         : memory_auto_plan(auto_plan), ub_strategy_(ub_strategy), auto_sync_(auto_sync),
           path_steps_(path_steps), proof_(std::move(proof)) {
       bool m300 = func->GetAttr<String>("npu_platform").value_or(String("")) == "M300";
-      allow_inplace_ = ub_strategy_ == "inplace" && m300;
+      strict_coalesce_ = coalesce;
+      allow_inplace_ = (ub_strategy_ == "inplace" || coalesce) && m300;
       allow_loop_reuse_ = loop_reuse && auto_sync && m300 && !ub_strategy_.empty();
       retry_ub_ties_ = m300 && auto_plan && ub_strategy_.empty();
       // Preserve layouts needed by CalculateBufferSize.
@@ -236,6 +297,8 @@ private:
     int64_t UBBytes() const { return ub_bytes_; }
     int64_t UBLiveBytes() const { return ub_live_bytes_; }
     int64_t UBLowerBound() const { return ub_lower_bound_; }
+    int MergedCount() const { return static_cast<int>(ub_successor_.size()); }
+    const M300BroadcastWork &BroadcastWork() const { return work_; }
     int PathIterations() const { return path_iterations_; }
 
     const AscendUBLiveRangeSplit::Proof &GetProof() const { return proof_; }
@@ -437,6 +500,17 @@ private:
 
     using UBPair = std::pair<const VarNode *, const VarNode *>;
     UBPair InplaceCandidate(const CallNode *call) const {
+      if (strict_coalesce_) {
+        if (!after_full_barrier_) return {};
+        auto full = [this](const PrimExpr &arg, int64_t n, int mask) {
+          return FullUBOperand(arg, n, mask);
+        };
+        auto pair = M300LastUse(call, external_shape_map_, full);
+        if (!pair.first || !ub_lifetimes_.count(pair.first) ||
+            ub_lifetimes_.count(pair.second) || ub_lifetimes_.at(pair.first).end == ub_phase_)
+          return {};
+        return pair;
+      }
       if (!call || call->args.size() != 4 ||
           !(call->op.same_as(ascend_add()) || call->op.same_as(ascend_div())))
         return {};
@@ -494,11 +568,17 @@ private:
       const auto *call = op->value.as<CallNode>();
       if (call && call->op.same_as(ascend_reinterpretcast()))
         BindUBView(call);
+      if (call && call->op.same_as(ascend_broadcast())) work_.Observe(call, flat_trips_);
       UBPair candidate{};
       if (in_flat_loop_)
         loop_overwrite_ = LoopOverwrite(call);
       if (allow_inplace_ && !ub_control_depth_ && !in_flat_loop_)
         candidate = InplaceCandidate(call);
+      if (strict_coalesce_) {
+        after_full_barrier_ = call && call->op.same_as(ascend_pipe_barrier()) &&
+                              call->args.size() == 1 && call->args[0].as<StringImmNode>() &&
+                              call->args[0].as<StringImmNode>()->value == "ALL";
+      }
       scope_.push_back(StmtEntry());
       StmtExprVisitor::VisitStmt_(op);
       if (candidate.first)
@@ -591,7 +671,9 @@ private:
         // on every iteration. Pin all other operands over the whole loop.
         const int64_t begin = ub_phase_;
         in_flat_loop_ = true;
+        flat_trips_ = op->extent.as<IntImmNode>()->value;
         VisitNewScope(op);
+        flat_trips_ = 0;
         in_flat_loop_ = false;
         loop_overwrite_ = nullptr;
         for (const auto &[buf, overwritten] : loop_first_write_) {
@@ -1621,6 +1703,10 @@ private:
     int path_steps_;
     AscendUBLiveRangeSplit::Proof proof_;
     int path_iterations_{0};
+    M300BroadcastWork work_;
+    int64_t flat_trips_{0};
+    bool strict_coalesce_{false};
+    bool after_full_barrier_{false};
     bool allow_inplace_{false};
     bool allow_loop_reuse_{false};
     bool retry_ub_ties_{false};
